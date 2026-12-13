@@ -4,6 +4,15 @@ This is a fork of Procdox's Framebar viewer mod that allows you to see a SF6 sty
 
 ![image info](./docs/readme_banner.png)
 
+## Situation Library (this fork)
+
+This fork adds a situation library for training mode: tag a moment in a replay, then drill it in training with the
+opponent playing an editable [Eddienput](https://github.com/nirgoren/Eddienput) script, random mixups included. A local
+companion web app browses and edits the library. Replay takeover (F6-F9) is built in, so don't install WistfulHopes'
+build alongside it.
+
+**Setup, keys and usage: [docs/SETUP.md](docs/SETUP.md).**
+
 ## Manual Installation
 Download the `Standalone.zip` file from releases, and extract the contents into the win64 directory of GGST. If you are upgrading, delete the existing "cache" folder as it can cause issues if it is out of date.
 
@@ -45,6 +54,21 @@ Additionally, there are some space saving features. If a segment of frames is lo
 - W: Rewind 1 second
 - E: Fast forward 1 second
 - R: Fast forward 3 seconds
+- F6 / F7 / F8 / F9: replay takeover (see below)
+
+### Replay takeover (replay mode only)
+
+Ported from WistfulHopes' *GGST Frame Viewer + Replay Takeover* onto this fork's current-patch offsets.
+
+- F6: save the current frame (the drill start). One save per round; a new round clears it.
+- F7 / F8: take control of P1 / P2 with your controller. Press the same key again to give control back to the replay.
+- F9: load the save. Your side stays under your control, so you can retry straight away.
+
+While you control a side, the other side keeps playing the replay's recorded inputs, blind to what you change. The replay's own pause/speed controls are off while you control a side (they would read the same pad), so use F3/F4 to pause and step, and release control before seeking with Q/W/E/R.
+
+A status line in the top-left shows who you control, the saved frame, and "OFF SCRIPT" once the battle no longer matches the replay. Loading a save made before you took control, or seeking back, puts the battle back on the replay's timeline. The save uses the same snapshot system as rewind, so if rewind has turned itself off (a `[rewind] disabled` line in UE4SS.log), saving and loading are off too.
+
+If a game update breaks any takeover signature, takeover turns itself off (see `[takeover]` lines in UE4SS.log) and the frame viewer keeps working.
 
 ## TODO:
 - Fix Leo backstance move lengths
