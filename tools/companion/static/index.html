@@ -12,8 +12,6 @@
 <header class="top">
   <h1>Situation Library</h1>
   <input id="search" type="search" placeholder="Search names, notes and tags" aria-label="Search situations">
-  <select id="filter-you" aria-label="Character"></select>
-  <select id="filter-opp" aria-label="Other character"></select>
   <label class="button" id="import-label">Import zip<input id="import" type="file" accept=".zip" hidden></label>
 </header>
 
@@ -42,6 +40,7 @@
     <div class="title-row">
       <input class="name" aria-label="Name">
       <div class="title-actions">
+        <button class="button primary" data-play title="Loads it in the game (training mode, same two characters)">Play ingame</button>
         <a class="button" data-export>Export zip</a>
         <button class="button quiet" data-delete>Delete</button>
       </div>
@@ -56,11 +55,27 @@
         <fieldset class="field decks-field"><legend>In decks</legend><div data-deck-checks></div></fieldset>
       </div>
     </div>
-    <div class="save-row"><button class="button primary" data-save-meta disabled>Save details</button><span data-meta-state></span></div>
+    <div class="save-row"><span class="save-state" data-meta-state aria-live="polite"></span></div>
 
     <div class="scripts">
-      <p class="facts">Each character has one script. Practising as a character, its first frames are played for you until the takeover; as the CPU, all of it plays.</p>
+      <div class="variant-bar" role="tablist" aria-label="Variants" data-variants></div>
+      <p class="facts" data-variant-note></p>
+      <div class="timing-row" data-timing hidden>
+        <label class="check" title="Off: nobody takes over, both characters play their scripts"><input type="checkbox" data-takeover> Takeover</label>
+        <label>You take over at frame <input type="number" min="0" class="num" data-lead aria-label="Takeover frame"></label>
+        <button class="button small quiet" data-lead-sel title="The first selected frame">From selection</button>
+        <label>Ends at frame <input type="number" min="1" class="num" data-end aria-label="End frame"></label>
+        <button class="button small quiet" data-end-sel title="After the last selected frame">From selection</button>
+      </div>
+      <div class="timing-row" data-start-row title="How the situation starts, for every variant">
+        <button class="button small" data-set-pos aria-expanded="false">Set starting positions</button>
+        <label><span data-meter-label-p1>P1 tension (%)</span> <input type="number" min="0" max="100" step="any" class="num" data-meter-p1 aria-label="P1 starting tension percent"></label>
+        <label><span data-meter-label-p2>P2 tension (%)</span> <input type="number" min="0" max="100" step="any" class="num" data-meter-p2 aria-label="P2 starting tension percent"></label>
+      </div>
+      <div class="start-picker" data-pos-picker hidden></div>
       <div class="script-tabs" role="tablist" data-script-tabs></div>
+      <div class="track-bar" data-tracks></div>
+      <div class="insert-row" data-insert-move></div>
       <div class="timeline-wrap">
         <canvas class="timeline" data-timeline tabindex="0" aria-label="Input timeline: drag to select frames, then type a direction 1-9 or a button letter"></canvas>
       </div>
@@ -69,12 +84,14 @@
         <button class="button small" data-remove>Remove frames</button>
         <button class="button small" data-trim>Trim after selection</button>
         <button class="button small" data-undo>Undo</button>
+        <button class="button small" data-reset-rec title="Put the recording back: this character's inputs, the takeover, end, start positions and tension">Reset to original</button>
+        <label class="check"><input type="checkbox" data-show-rec> Show the original underneath</label>
+        <span class="sel-info" data-sel-info aria-live="polite"></span>
         <span class="hint" data-hint></span>
       </div>
       <textarea class="script-text" data-text spellcheck="false" aria-label="Eddienput script"></textarea>
       <div class="save-row">
-        <button class="button primary" data-save-script disabled>Save script</button>
-        <button class="button quiet" data-revert disabled>Revert</button>
+        <span class="save-state" data-save-state aria-live="polite" title="Changes save by themselves and the game loads them (Ctrl+S saves at once)"></span>
         <span class="parse" data-parse></span>
       </div>
       <label class="then-row"><span data-then-label>As the CPU, after this script</span>
@@ -90,26 +107,16 @@
     <div class="grading" data-grading>
       <h3>Grading</h3>
       <div class="practise-row" role="tablist" data-practise></div>
-      <p class="facts">A rep passes when every condition that applies passes. In game, the notice after each rep says PASS or FAIL and why. With no conditions, reps aren't graded.</p>
+      <p class="facts">Grading turns the situation into a drill: a rep passes when every condition that applies passes, and the notice in game says PASS or FAIL and why. With no conditions, reps aren't graded.</p>
       <div class="mixup-names" data-mixup-names></div>
       <div class="conditions" data-conditions></div>
       <div class="save-row">
         <button class="button small" data-add-cond>Add condition</button>
         <button class="button small" data-from-timeline title="Select frames on the timeline above first">Add from timeline selection</button>
-        <button class="button primary" data-save-grading disabled>Save grading</button>
-        <span data-grading-state></span>
+        <span class="save-state" data-grading-state aria-live="polite"></span>
       </div>
-      <details class="unnamed" data-unnamed hidden>
-        <summary>Moves without notation</summary>
-        <p class="facts">Pick the Dustloop move for each. Saved in the app's name table (data/names), so it's done once per character.</p>
-        <div data-unnamed-list></div>
-      </details>
     </div>
 
-    <div class="reps">
-      <h3>Recent reps</h3>
-      <table data-reps><thead><tr><th>When</th><th>As</th><th>Played</th><th>Ended by</th><th>Result</th><th>Drift</th><th>Mixup picks</th></tr></thead><tbody></tbody></table>
-    </div>
   </section>
 </template>
 
@@ -121,13 +128,14 @@
     </div>
     <p class="facts">In game, the L panel shows a deck's situations for the loaded matchup, in this order. Left/Right switch decks.</p>
     <ol class="deck-items" data-items></ol>
-    <div class="save-row"><button class="button primary" data-save>Save deck</button><span data-state></span></div>
+    <div class="save-row"><span class="save-state" data-state aria-live="polite"></span></div>
     <h3>Add situations</h3>
     <ul class="deck-add" data-add></ul>
   </section>
 </template>
 
 <script src="eddie.js"></script>
+<script src="combo.js"></script>
 <script src="app.js"></script>
 <script src="grading.js"></script>
 </body>

@@ -1,4 +1,5 @@
 #include "grading.h"
+#include <cctype>
 
 #include <algorithm>
 #include <climits>
@@ -28,9 +29,9 @@ std::string moveText(const Condition &c) {
   return "";
 }
 
-std::string whose(const std::string &attacker) {
+std::string whose(const std::string &attacker, const std::string &opponent = "") {
   if (attacker == "you") return "your ";
-  if (attacker == "opponent") return "opponent's ";
+  if (attacker == "opponent") return opponent.empty() ? "opponent's " : opponent + "'s ";
   return "";
 }
 
@@ -132,10 +133,17 @@ bool applies(const Condition &c, const RepInfo &rep, std::string &why) {
 
 } // namespace
 
-std::string describe(const Condition &c) {
-  const std::string who = whose(c.attacker), move = moveText(c);
+std::string describe(const Condition &c, const std::string &opponent) {
+  const std::string who = whose(c.attacker, opponent), move = moveText(c);
   std::string what;
-  if (c.event == "hit") what = who + (move.empty() ? "attack" : move) + " hits";
+  // a throw connects (the events call it a hit: the throw's action, then ThrowExe); it can't be blocked
+  // "Throw" ending a word (6D or 4D (Throw), NmlAtkThrow), not inside a name (Johnny's ThrowCard_A is a card, not a throw)
+  bool throw_move = false;
+  for (size_t at = move.find("Throw"); at != std::string::npos && !throw_move; at = move.find("Throw", at + 1)) {
+    const size_t end = at + 5;
+    throw_move = end >= move.size() || !(std::isalnum(static_cast<unsigned char>(move[end])) || move[end] == '_');
+  }
+  if (c.event == "hit") what = who + (move.empty() ? "attack" : move) + (throw_move ? " connects" : " hits");
   else if (c.event == "blocked") what = who + (move.empty() ? "attack" : move) + " blocked";
   else if (c.event == "whiff") what = who + (move.empty() ? "attack" : move) + " whiffs";
   else what = who + c.event + (move.empty() ? "" : " " + move);

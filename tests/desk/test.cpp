@@ -1,6 +1,7 @@
 #include "../../StriveFrameData/src/situation.cpp"
 #include "event_log_stub.h"
 #include "../../StriveFrameData/src/eddie.cpp"
+#include "../../StriveFrameData/src/training_settings.cpp"
 #include <cassert>
 #include <iostream>
 // stubs
@@ -14,6 +15,10 @@ InputHistory readHistory(asw_engine *, int) { return {}; }
 bool rebuildable(const SideState &s) { return s.state != "Busy"; }
 std::wstring rebuild(const RebuildSpec &) { return L""; }
 int framesSinceRebuild() { return 0; }
+int positionShift() { return 0; }
+bool settled() { return true; }
+std::wstring unsettledReason() { return L""; }
+const std::vector<uint8_t> &rebuildSnapshot(int) { static std::vector<uint8_t> none; return none; }
 void stopPlayback() {}
 }
 int main() {
@@ -39,6 +44,7 @@ int main() {
     }
     buffer.push_back(f);
   }
+  buffer[39].side[1].chara_values = {{"bullets", 3}, {"focus", 4500}}; // a character's own values (chara_state.h)
   you_side = 1; // practise as Johnny
   tag.active = true; tag.frame = 1060; tag.replay = true;
   // finishTag uses buffer.back() as the end
@@ -56,6 +62,7 @@ int main() {
   assert(L.spec.side[0].pos_x == s0.side[1].pos_x - 3200000);
   assert(L.spec.side[1].hp == s0.side[0].hp && L.spec.side[1].state == "CmnActFDownLoop");
   assert(L.spec.side[1].enable_flag == 0xA0013146 && L.spec.side[1].flags[4] == 5);
+  assert(L.spec.side[0].chara_values == s0.side[1].chara_values && L.spec.side[1].chara_values.empty());
   assert(L.spec.history[0] == s0.history[1] && L.spec.history[1] == s0.history[0]);
   assert(L.spec.camera.center == s0.camera.center - 3200);
   // inputs: convert back to absolute with the previous frame's facing and compare with the capture
@@ -69,12 +76,51 @@ int main() {
       if (f != uint16_t(cur.side[s].input)) { std::cerr << "mismatch at " << i << " side " << k << "\n"; return 1; }
     }
   }
-  assert(L.spec.live_from[0] == 21 && L.spec.live_from[1] == INT_MAX && L.spec.inputs_relative);
+  // saved without a takeover (no I while tagging): your character plays its whole script, the pad never takes over
+  assert(!L.takeover && L.spec.live_from[0] == INT_MAX && L.spec.live_from[1] == INT_MAX && L.spec.inputs_relative);
   std::cout << "situation round trip ok\n";
+
+  // takeover turned on (in the app): you take over at the lead-in
+  {
+    const fs::path sj = list[0] / "situation.json";
+    std::string text = readText(sj);
+    const size_t at = text.find("\"takeover\": false");
+    assert(at != std::string::npos);
+    text.replace(at, std::string("\"takeover\": false").size(), "\"takeover\": true");
+    { std::ofstream o(sj, std::ios::binary); o << text; }
+    Loaded N; assert(loadFile(list[0], N, err, 1) || (std::cerr << err << "\n", false));
+    { std::vector<int> ch, st; buildRepInputs(N, ch, st); }
+    assert(N.takeover && N.spec.live_from[0] == 21 && N.lead_in == 21);
+    std::cout << "takeover ok\n";
+  }
 
   // refusal: tag inside busy span with no rebuildable frame
   buffer.clear();
   for (int i = 0; i < 400; ++i) { Frame f; f.frame = i; f.round = 1; f.side[0].state = f.side[1].state = "Busy"; buffer.push_back(f); }
   tag.active = true; tag.frame = 390;
-  std::wcout << finishTag() << L"\n";
+  const std::wstring refused = finishTag();
+  std::wcout << refused << L"\n";
+  assert(refused.find(L"Not saved") == 0 && refused.find(L"mid-action") != std::wstring::npos);
+
+  // nothing neutral before the tag, but soon after: starts there (and the takeover can't be before the start)
+  for (auto &f : buffer) f.side[0].state = f.side[1].state = "Busy";
+  for (int i = 400; i < 500; ++i) {
+    Frame f; f.frame = i; f.round = 1;
+    for (int s = 0; s < 2; ++s) { f.side[s].chara = s ? 5 : 24; f.side[s].state = "CmnActStand"; f.side[s].can_act = true; }
+    if (i < 405) f.side[0].state = "Busy";
+    buffer.push_back(f);
+  }
+  tag.active = true; tag.frame = 390; tag.takeover = 395;
+  const std::wstring later = finishTag();
+  std::wcout << later << L"\n";
+  assert(later.find(L"Not saved") == std::wstring::npos);
+  auto two = listMatchup(24, 5);
+  assert(two.size() == 2);
+  Loaded F;
+  for (const auto &d : two) {
+    Loaded x; assert(loadFile(d, x, err, 1));
+    if (x.length != 39) F = x;
+  }
+  assert(F.lead_in == 0 && F.length == 499 - 405 && F.takeover);
+  std::cout << "start after the tag ok\n";
 }

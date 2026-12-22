@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import secrets
 import shutil
 import sys
 import threading
@@ -25,7 +26,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from names import Names, is_move  # noqa: E402
+import movefile  # noqa: E402
+from names import Names, expand, is_move  # noqa: E402
 
 if sys.version_info < (3, 9):
     sys.exit(f"The companion app needs Python 3.9 or newer (this is {sys.version.split()[0]}).")
@@ -46,6 +48,40 @@ CHARA = ["Sol", "Ky", "May", "Axl", "Chipp", "Potemkin", "Faust", "Millia", "Zat
          "Unika", "Lucy"]
 
 
+def rle_frames(rle):
+    """situation.json run-length inputs ([frames, numpad, buttons]) -> one (numpad, button bits) per frame"""
+    out = []
+    for item in rle:
+        try:
+            n, d, b = int(item[0]), int(item[1]), str(item[2])
+        except (TypeError, ValueError, IndexError):
+            continue
+        bits = int(b, 16) if b.lower().startswith("0x") else sum({"P": 0x10, "K": 0x20, "S": 0x40, "H": 0x80, "D": 0x100}.get(c, 0) for c in b)
+        out += [(d, bits)] * n
+    return out
+
+
+# positions for a situation made from scratch stay within this (game units, stage middle 0). The camera's centre stops
+# 960 from the middle and it shows 640 either side (action_set.cpp), so the walls are about 1,600,000 out.
+STAGE_HALF = 1_550_000
+
+
+def strip_notes(text):
+    """an Eddienput script without its comment lines (the "configs" line and the inputs stay)"""
+    lines = text.replace("\r\n", "\n").split("\n")
+    return "\n".join(l for l in lines if not l.lstrip().startswith("#"))
+
+
+def find_variant(data, vid):
+    """the recording (situation.json itself) for "", else the variant with that id"""
+    if not vid:
+        return data
+    for v in data.get("variants") or []:
+        if v.get("id") == vid:
+            return v
+    raise ApiError(f"no variant {vid}")
+
+
 def chara_folder(cid):
     if cid == 34:
         return "Ragna"
@@ -56,7 +92,6 @@ def chara_folder(cid):
 
 # drill grading (StriveFrameData/include/grading.h): the app checks and edits conditions; the mod grades
 STANCES = ("standing", "crouching", "air")
-REP_EVENT_FILES = 20  # recent reps whose events feed the move pickers
 
 
 def validate_success(success, mixup_names):
@@ -87,9 +122,16 @@ def validate_success(success, mixup_names):
             clean["attacker"] = attacker
         if c.get("move"):
             clean["move"] = str(c["move"])[:60]
+        inputs = c.get("inputs") or []
+        if not isinstance(inputs, list) or not all(isinstance(a, str) for a in inputs):
+            bad('"inputs" must be a list of move inputs')
+        if inputs:
+            clean["inputs"] = [a[:40] for a in inputs]
         actions = c.get("actions") or []
         if not isinstance(actions, list) or not all(isinstance(a, str) for a in actions):
             bad('"actions" must be a list of action names')
+        if inputs and not actions:
+            bad(f"{c.get('move') or ', '.join(inputs)} hasn't been seen in a recording yet, so the game can't recognise it")
         if actions:
             clean["actions"] = actions
         stance = c.get("stance") or ""
@@ -184,22 +226,7 @@ class Library:
 
     # ---- reading ----
 
-    def reps(self):
-        """reps.jsonl grouped by situation path"""
-        out = {}
-        path = self.root / "reps.jsonl"
-        if not path.is_file():
-            return out
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                try:
-                    r = json.loads(line)
-                except ValueError:
-                    continue
-                out.setdefault(r.get("path", ""), []).append(r)
-        return out
-
-    def summary(self, folder: Path, reps):
+    def summary(self, folder: Path):
         rel = self.rel(folder)
         a, b = rel.split("/")[:2]
         item = {"path": rel, "p1": a, "p2": b, "folder": folder.name, "matchup": " vs ".join(sorted((a, b)))}
@@ -209,15 +236,13 @@ class Library:
             item.update(name=folder.name, error=f"situation.json unreadable: {e}")
             return item
         start = data.get("start", {})
-        r = reps.get(rel, [])
         item.update(
             name=data.get("name", folder.name), notes=data.get("notes", ""), tags=data.get("tags", []),
             created=data.get("created", ""), schema=data.get("schema"), game_build=data.get("game_build", ""),
             lead_in=start.get("frames_before_tag", 0), length=data.get("length_frames", 0), source=data.get("source", {}),
-            reps={"count": len(r), "drifts": sum(1 for x in r if x.get("drift_frame") is not None),
-                  "last": r[-1]["time"] if r else None},
-            passes=sum(1 for x in r[-20:] if x.get("result") == "pass"),
-            graded_reps=sum(1 for x in r[-20:] if x.get("result") in ("pass", "fail")),
+            takeover=start.get("takeover", True),
+            positions={k: ((start.get(k) or {}).get("pos") or [0, 0])[0] for k in SIDES},
+            meter={k: (start.get(k) or {}).get("tension", 0) for k in SIDES},
         )
         if data.get("schema") != SCHEMA:
             item["old"] = True
@@ -238,10 +263,13 @@ class Library:
                                   "mixups": bool(re.search(r"^\s*startmix\b", text, re.M))}
         item["mixups"] = any(v["mixups"] for v in item["scripts"].values())
         item["graded"] = {k: len(((data.get("practise") or {}).get(k) or {}).get("success") or []) for k in SIDES}
+        item["variants"] = [{"id": v.get("id", ""), "name": v.get("name", ""),
+                             "lead_in": v.get("frames_before_tag", item["lead_in"]), "length": v.get("length_frames", item["length"]),
+                             "takeover": v.get("takeover", item["takeover"])}
+                            for v in data.get("variants") or [] if v.get("id")]
         return item
 
     def list(self):
-        reps = self.reps()
         items = []
         if self.situations.is_dir():
             for you in sorted(self.situations.iterdir()):
@@ -252,73 +280,153 @@ class Library:
                         continue
                     for folder in sorted(opp.iterdir(), reverse=True):
                         if (folder / "situation.json").is_file():
-                            items.append(self.summary(folder, reps))
+                            items.append(self.summary(folder))
         return items
 
     def detail(self, rel):
         folder = self.folder(rel)
         data = json.loads((folder / "situation.json").read_text(encoding="utf-8"))
-        reps = self.reps().get(rel, [])
-        summary = self.summary(folder, {rel: reps})
+        summary = self.summary(folder)
         if summary.get("old"):
-            return {"summary": summary, "json": data, "scripts": {}, "context": [], "reps": reps[-50:], "actions": {}, "dustloop": {}}
+            return {"summary": summary, "json": data, "scripts": {}, "context": [], "actions": {}, "dustloop": {}}
         scripts = {}
         for k in SIDES:
             file = ((data.get("scripts") or {}).get(k) or {}).get("file")
             if file and (folder / file).is_file():
                 scripts[k] = (folder / file).read_text(encoding="utf-8", errors="replace")
-        # context.csv: each character's recorded action per frame, from the start frame (offset 0)
-        context = []
-        ctx = folder / "context.csv"
-        if ctx.is_file():
-            lines = ctx.read_text(encoding="utf-8", errors="replace").splitlines()
-            if lines:
-                head = lines[0].split(",")
-                col = {name: i for i, name in enumerate(head)}
-                for line in lines[1:]:
-                    v = line.split(",")
-                    if len(v) < len(head):
-                        continue
-                    try:
-                        if int(v[col["offset"]]) < 0:
-                            continue
-                    except (KeyError, ValueError):
-                        continue
-                    context.append({k: v[col[f"{k}_state"]] if f"{k}_state" in col else "" for k in SIDES})
-        # moves seen for each character (the recording, then recent reps' events), in notation, for the condition editor
+        self.tidy_variants(folder, data)
+        # each variant's scripts, by id
+        variant_scripts = {}
+        for v in data.get("variants") or []:
+            vs = {}
+            for k in SIDES:
+                file = ((v.get("scripts") or {}).get(k) or {}).get("file")
+                if file and re.fullmatch(r"[A-Za-z0-9_.-]+", file) and (folder / file).is_file():
+                    vs[k] = (folder / file).read_text(encoding="utf-8", errors="replace")
+            variant_scripts[v.get("id", "")] = vs
+        context = self.context_states(folder)
+        # moves seen for each character in the recording, in notation
         chars = data.get("characters", {})
         seen = {k: set() for k in SIDES}
         for row in context:
             for k in SIDES:
                 seen[k].add(row[k])
-        for r in reps[-REP_EVENT_FILES:]:
-            you = r.get("as") if r.get("as") in SIDES else "p1"
-            other = "p2" if you == "p1" else "p1"
-            for e in self.rep_events(r.get("events", ""), quiet=True):
-                if e.get("move") and e.get("side") in ("you", "opponent"):
-                    seen[you if e["side"] == "you" else other].add(e["move"])
+        self.learn_names()
         actions = {k: self.names.table(chars.get(k), [a for a in seen[k] if is_move(a) or a in MOVEMENT]) for k in SIDES}
-        return {"summary": summary, "json": data, "scripts": scripts, "context": context, "reps": reps[-50:],
-                "actions": actions, "dustloop": {k: self.names.moves(chars.get(k)) for k in SIDES}}
+        moves = {k: self.move_list(chars.get(k), seen[k]) for k in SIDES}
+        # the side to show grading for first: the character you practised as most recently (the mod's settings.json)
+        practise_default = "p1"
+        try:
+            recent = json.loads((self.root / "settings.json").read_text(encoding="utf-8")).get("practise_as") or []
+        except (OSError, ValueError):
+            recent = []
+        for cid in recent:
+            hits = [k for k in SIDES if chars.get(k) == cid]
+            if hits:
+                practise_default = hits[0]
+                break
+        return {"summary": summary, "json": data, "scripts": scripts, "context": context,
+                "practise_default": practise_default, "actions": actions, "moves": moves,
+                "movedata": {k: self.movedata(chars.get(k)) for k in SIDES},
+                "variant_scripts": variant_scripts, "dustloop": {k: self.names.moves(chars.get(k)) for k in SIDES}}
 
-    def rep_events(self, rel, quiet=False):
-        """one rep's events file (reps/<file>.jsonl under the library)"""
-        if not rel or not re.fullmatch(r"reps/[A-Za-z0-9_.-]+\.jsonl", rel):
-            if quiet:
-                return []
-            raise ApiError("bad events file")
-        path = self.root / rel
-        if not path.is_file():
-            if quiet:
-                return []
-            raise ApiError("no such events file", HTTPStatus.NOT_FOUND)
+    def move_list(self, chara, seen=()):
+        """every move the character has, for the condition editor: movement, then Dustloop's moves (normals, specials,
+        supers, ...), each with its label and the action names it is ("actions" empty: no recording has shown which
+        action it is yet, so it can't be graded)"""
         out = []
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                try:
-                    out.append(json.loads(line))
-                except ValueError:
+        for inp in ("Dash", "Backdash", "Jump", "Airdash", "Air backdash", "Burst", "RC"):
+            out.append({"input": inp, "label": inp, "type": "movement", "actions": self.names.actions_for(chara, inp, seen)})
+        for m in self.names.moves(chara):
+            for inp in expand(m["input"]):
+                out.append({"input": inp, "label": self.names.describe(chara, inp), "type": m["type"] or "other",
+                            "actions": self.names.actions_for(chara, inp, seen)})
+        return out
+
+    def movedata(self, chara):
+        """a character's moves for the combo console and the timeline: frame data from the measurer (moveprobe.h; the
+        checked copy shipped with the app, else the latest measurement in the library), with the cancels from the
+        character's move file (data/moves, tested by hand: movefile.py) where it has the move. None if neither."""
+        name = chara_folder(chara)
+        measured, checked = None, False
+        for path, ok in ((HERE / "data" / "movedata" / f"{name}.json", True), (self.root / "movedata" / f"{name}.json", False)):
+            try:
+                measured, checked = json.loads(path.read_text(encoding="utf-8")), ok
+                break
+            except (OSError, ValueError):
+                continue
+        hand, error = None, ""
+        try:
+            hand = movefile.load(movefile.path_for(name))
+        except movefile.MoveFileError as e:
+            error = str(e)
+        if measured is None and hand is None:
+            return {"moves": {}, "checked": False, "move_file": False, "move_file_error": error} if error else None
+        return {"checked": checked, "moves": movefile.merge(measured, hand), "move_file": hand is not None,
+                "move_file_error": error}
+
+    def learn_names(self):
+        """name the actions no table knows from every recording in the library (names.learn), once per change"""
+        files = sorted(self.situations.glob("*/*/*/situation.json")) if self.situations.is_dir() else []
+        stamp = tuple((str(f), f.stat().st_mtime) for f in files)
+        md_files = [HERE / "data" / "movedata", self.root / "movedata"]
+        stamp = stamp + tuple((str(p), p.stat().st_mtime) for d in md_files if d.is_dir() for p in sorted(d.glob("*.json")))
+        if getattr(self, "_learned_stamp", None) == stamp:
+            return
+        self._learned_stamp = stamp
+        recordings = {}
+        for f in files:
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if data.get("schema") != SCHEMA or not isinstance(data.get("as_recorded"), dict):
+                continue
+            states = self.context_states(f.parent)
+            for k in SIDES:
+                chara = (data.get("characters") or {}).get(k)
+                frames = rle_frames(data["as_recorded"].get(k) or [])
+                if not frames or not states:
                     continue
+                recordings.setdefault(chara, []).append(
+                    [(states[i][k],) + frames[min(i, len(frames) - 1)] for i in range(len(states))])
+        for chara, recs in recordings.items():
+            self.names.learn(chara, recs)
+        # measured moves (moveprobe.h) say exactly which action each input is
+        for cid in list(range(len(CHARA))) + [34]:
+            md = self.movedata(cid)
+            if not md:
+                continue
+            table = self.names.learned.setdefault(cid, {})
+            for inp, m in md["moves"].items():
+                for ctx in ("whiff", "hit", "block"):
+                    action = (m.get(ctx) or {}).get("action")
+                    if action and self.names.lookup(cid, action)[1] in (None, "learned"):
+                        table[action] = inp
+                        break
+
+    @staticmethod
+    def context_states(folder: Path):
+        """context.csv: each character's recorded action per frame from the start frame (offset 0): [{p1, p2}]"""
+        out = []
+        ctx = folder / "context.csv"
+        if not ctx.is_file():
+            return out
+        lines = ctx.read_text(encoding="utf-8", errors="replace").splitlines()
+        if not lines:
+            return out
+        head = lines[0].split(",")
+        col = {name: i for i, name in enumerate(head)}
+        for line in lines[1:]:
+            v = line.split(",")
+            if len(v) < len(head):
+                continue
+            try:
+                if int(v[col["offset"]]) < 0:
+                    continue
+            except (KeyError, ValueError):
+                continue
+            out.append({k: v[col[f"{k}_state"]] if f"{k}_state" in col else "" for k in SIDES})
         return out
 
     # ---- writing ----
@@ -355,13 +463,74 @@ class Library:
             if "tags" in body:
                 tags = body["tags"] if isinstance(body["tags"], list) else []
                 data["tags"] = sorted({str(t).strip().lower()[:40] for t in tags if str(t).strip()})
-            if data.get("schema") != SCHEMA and ("cpu" in body or "practise" in body):
+            if data.get("schema") != SCHEMA and ("cpu" in body or "practise" in body or "timing" in body):
                 raise ApiError("convert it first: open the library in game (L) with this matchup loaded")
+            # the recording or one of its variants: CPU settings, conditions and timing go there
+            tgt = find_variant(data, body.get("variant") or "")
+            # the original's timing, start positions and meter can be edited: as recorded, they're kept once in
+            # as_recorded.tagged, so "Reset to original" can always put them back
+            rec = data.get("as_recorded") if isinstance(data.get("as_recorded"), dict) else None
+            st = data.get("start", {})
+            if rec is not None and "tagged" not in rec and (("timing" in body and tgt is data) or "positions" in body or "meter" in body):
+                rec["tagged"] = {"lead_in": st.get("frames_before_tag", 0), "length": data.get("length_frames", 0),
+                                 "takeover": st.get("takeover", True),
+                                 "positions": {k: ((st.get(k) or {}).get("pos") or [0, 0])[0] for k in SIDES}}
+            if rec is not None and "meter" in body and "meter" not in rec["tagged"]:  # tagged before meter could be edited
+                rec["tagged"]["meter"] = {k: (st.get(k) or {}).get("tension", 0) for k in SIDES}
+            if "positions" in body:  # the characters' start positions (stage-relative x), for every variant
+                ps = body["positions"] or {}
+                for k, x in ps.items():
+                    if k not in SIDES or not isinstance(x, int) or isinstance(x, bool) or abs(x) > STAGE_HALF:
+                        raise ApiError(f"positions are p1 / p2 x, from -{STAGE_HALF} to {STAGE_HALF}")
+                xs = lambda: [((data.get("start", {}).get(k) or {}).get("pos") or [0, 0])[0] for k in SIDES]
+                before = xs()
+                for k, x in ps.items():
+                    side = data.setdefault("start", {}).setdefault(k, {})
+                    pos = side.get("pos") or [0, 0]
+                    side["pos"] = [x, pos[1] if len(pos) > 1 else 0]
+                after = xs()
+                if after[0] == after[1]:
+                    raise ApiError("the characters can't stand on the same spot")
+                # moved past each other: both turn round, so whoever faced the other still does
+                if (before[0] < before[1]) != (after[0] < after[1]):
+                    for k in SIDES:
+                        side = data["start"][k]
+                        if side.get("facing") in ("left", "right"):
+                            side["facing"] = "left" if side["facing"] == "right" else "right"
+            if "meter" in body:  # the characters' starting tension (0 to 10000, 100.00%), for every variant
+                ms = body["meter"] or {}
+                for k, t in ms.items():
+                    if k not in SIDES or not isinstance(t, int) or isinstance(t, bool) or not 0 <= t <= 10000:
+                        raise ApiError("meter is p1 / p2 tension, from 0 to 10000")
+                    data.setdefault("start", {}).setdefault(k, {})["tension"] = t
+            if "timing" in body:
+                t = body["timing"] or {}
+                lead, length = t.get("lead_in"), t.get("length")
+                if not all(isinstance(x, int) and not isinstance(x, bool) for x in (lead, length)) or lead < 0 or length < 1:
+                    raise ApiError("timing needs a takeover frame (0 or more) and a length (1 or more)")
+                if lead + length > 60 * 60:
+                    raise ApiError("a situation can't be longer than a minute")
+                takeover = t.get("takeover", True)
+                if not isinstance(takeover, bool):
+                    raise ApiError("takeover is true or false")
+                holder = data.setdefault("start", {}) if tgt is data else tgt
+                if tgt is data:
+                    data["start"]["frames_before_tag"], data["length_frames"] = lead, length
+                else:
+                    tgt["frames_before_tag"], tgt["length_frames"] = lead, length
+                # no takeover: both characters play their scripts (nobody takes control). A variant says it either
+                # way (else it follows the original's)
+                if tgt is not data:
+                    holder["takeover"] = takeover
+                elif takeover:
+                    holder.pop("takeover", None)
+                else:
+                    holder["takeover"] = False
             # per character as the CPU: what follows its script, and names for its mixup options
             for k, cpu in (body.get("cpu") or {}).items():
                 if k not in SIDES or not isinstance(cpu, dict):
                     raise ApiError("cpu settings are per side: p1 or p2")
-                sc = data.setdefault("scripts", {}).setdefault(k, {})
+                sc = tgt.setdefault("scripts", {}).setdefault(k, {})
                 if "then" in cpu:
                     if cpu["then"] not in THEN_VALUES:
                         raise ApiError(f"then must be one of {', '.join(THEN_VALUES)}")
@@ -384,27 +553,28 @@ class Library:
                 if k not in SIDES or not isinstance(pr, dict):
                     raise ApiError("practise settings are per side: p1 or p2")
                 other = "p2" if k == "p1" else "p1"
-                names = ((data.get("scripts") or {}).get(other) or {}).get("mixup_names")
+                names = ((tgt.get("scripts") or {}).get(other) or {}).get("mixup_names")
                 try:
                     success = validate_success(pr.get("success"), names)
                 except ApiError as e:
                     raise ApiError(f"practising as {chara_folder(data['characters'][k])}: {e}")
-                mine = data.setdefault("practise", {}).setdefault(k, {})
+                mine = tgt.setdefault("practise", {}).setdefault(k, {})
                 if success:
                     mine["success"] = success
                 else:
                     mine.pop("success", None)
                     if not mine:
-                        data["practise"].pop(k)
-                if not data["practise"]:
-                    data.pop("practise")
+                        tgt["practise"].pop(k)
+                if not tgt["practise"]:
+                    tgt.pop("practise")
             self.write_json(folder / "situation.json", data)
-        return self.summary(folder, self.reps())
+        return self.summary(folder)
 
-    def write_script(self, rel, key, text):
+    def write_script(self, rel, key, text, variant=""):
         folder = self.folder(rel)
         data = json.loads((folder / "situation.json").read_text(encoding="utf-8"))
-        file = ((data.get("scripts") or {}).get(key) or {}).get("file") if key in SIDES else None
+        tgt = find_variant(data, variant)
+        file = ((tgt.get("scripts") or {}).get(key) or {}).get("file") if key in SIDES else None
         if data.get("schema") != SCHEMA or not file:
             raise ApiError("unknown script (old-format situations are converted when the library opens in game)")
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", file) or not (folder / file).is_file():
@@ -417,15 +587,125 @@ class Library:
             os.replace(tmp, folder / file)
         return {"ok": True}
 
-    def delete(self, rel):
+    def variant(self, rel, body):
+        """make, rename or delete a variant. new: a copy of the recording or of another variant ("from"), with its own
+        script files (v<n>_p1_<Character>.txt); returns the summary plus the variant's id"""
         folder = self.folder(rel)
-        dest = self.root / "_deleted" / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if dest.exists():
-            dest = dest.with_name(dest.name + f"_{int(time.time())}")
         with self.lock:
-            shutil.move(str(folder), str(dest))
-        return {"ok": True, "moved_to": str(dest)}
+            data = json.loads((folder / "situation.json").read_text(encoding="utf-8"))
+            if data.get("schema") != SCHEMA:
+                raise ApiError("convert it first: open the library in game (L) with this matchup loaded")
+            variants = data.setdefault("variants", [])
+            action = body.get("action")
+            if action == "new":
+                src = find_variant(data, body.get("from") or "")
+                used = {v.get("id") for v in variants}
+                n = 1
+                while f"v{n}" in used:
+                    n += 1
+                vid = f"v{n}"
+                name = str(body.get("name") or "").strip()[:60] or f"Edit {n}"
+                v = {"id": vid, "name": name,
+                     "frames_before_tag": src.get("frames_before_tag", data.get("start", {}).get("frames_before_tag", 0)),
+                     "length_frames": src.get("length_frames", data.get("length_frames", 0)),
+                     "scripts": {}, "practise": json.loads(json.dumps(src.get("practise") or {}))}
+                for k in SIDES:
+                    sc = json.loads(json.dumps((src.get("scripts") or {}).get(k) or {}))
+                    old = sc.get("file", "")
+                    new = f"{vid}_{k}_{chara_folder((data.get('characters') or {}).get(k))}.txt"
+                    if old and (folder / old).is_file():
+                        # the copy drops the recording's notes about what was played (they don't hold for an edit)
+                        text = (folder / old).read_text(encoding="utf-8", errors="replace")
+                        (folder / new).write_text(strip_notes(text), encoding="utf-8", newline="\n")
+                    sc["file"] = new
+                    v["scripts"][k] = sc
+                if not v["practise"]:
+                    v.pop("practise")
+                variants.append(v)
+            elif action == "rename":
+                v = find_variant(data, body.get("id") or "")
+                if v is data:
+                    raise ApiError("the original can't be renamed: rename the situation instead")
+                name = str(body.get("name") or "").strip()[:60]
+                if not name:
+                    raise ApiError("the name can't be empty")
+                v["name"] = name
+                vid = v["id"]
+            elif action == "delete":
+                v = find_variant(data, body.get("id") or "")
+                if v is data:
+                    raise ApiError("the original can't be deleted")
+                for sc in (v.get("scripts") or {}).values():
+                    f = sc.get("file", "")
+                    if re.fullmatch(r"v[0-9]+_[A-Za-z0-9_.-]+", f) and (folder / f).is_file():
+                        (folder / f).unlink()
+                variants.remove(v)
+                vid = ""
+            else:
+                raise ApiError("unknown variant action")
+            if not variants:
+                data.pop("variants")
+            self.write_json(folder / "situation.json", data)
+        out = self.summary(folder)
+        out["variant"] = vid
+        return out
+
+    def tidy_variants(self, folder, data):
+        """variants made on 18 Dec 2026: drop the copied notes about the recording from their scripts, and call the
+        variant made from earlier edits "Edit" (was "Edited")"""
+        changed = False
+        for v in data.get("variants") or []:
+            if v.get("name") == "Edited":
+                v["name"] = "Edit"
+                changed = True
+            for sc in (v.get("scripts") or {}).values():
+                f = sc.get("file", "")
+                if not re.fullmatch(r"v[0-9]+_[A-Za-z0-9_.-]+", f) or not (folder / f).is_file():
+                    continue
+                text = (folder / f).read_text(encoding="utf-8", errors="replace")
+                clean = strip_notes(text)
+                if clean != text:
+                    with self.lock:
+                        (folder / f).write_text(clean, encoding="utf-8", newline="\n")
+        if changed:
+            with self.lock:
+                self.write_json(folder / "situation.json", data)
+
+    def game_status(self):
+        """the mod's heartbeat (written every 2 s in training mode): how many seconds ago, or None"""
+        try:
+            r = json.loads((self.root / "game_status.json").read_text(encoding="utf-8"))
+            return {"age": int(time.time()) - int(r.get("time", 0)), "mod_version": r.get("mod_version", ""),
+                    "loaded": r.get("loaded")}
+        except (OSError, ValueError):
+            return {"age": None}
+
+    def play(self, rel, variant):
+        """ask the running game to load a situation (the mod checks play.json twice a second in training mode)"""
+        folder = self.folder(rel)
+        if variant:
+            find_variant(json.loads((folder / "situation.json").read_text(encoding="utf-8")), variant)
+        sent = int(time.time())
+        with self.lock:
+            tmp = self.root / "play.json.tmp"
+            tmp.write_text(json.dumps({"path": rel, "variant": variant, "time": sent}) + "\n", encoding="utf-8")
+            os.replace(tmp, self.root / "play.json")
+        return {"time": sent}
+
+    def play_result(self, sent):
+        """the game's answer to a Play request, once it has one"""
+        try:
+            r = json.loads((self.root / "play_result.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"done": False}
+        return {"done": r.get("time") == sent, "message": r.get("message", "")}
+
+    def delete(self, rel):
+        """a situation gone for good (the app asks first): situations are quick to make again from their replay"""
+        folder = self.folder(rel)
+        with self.lock:
+            shutil.rmtree(folder)
+        return {"ok": True}
 
     # ---- decks ----
 
@@ -478,6 +758,64 @@ class Library:
                 if p.is_file() and not p.name.endswith(".tmp"):
                     z.write(p, f"{folder.name}/{p.name}")
         return buf.getvalue(), folder.name + ".zip"
+
+    def new_situation(self, body):
+        """A situation made from scratch: both characters standing at the chosen positions, facing each other, with
+        empty scripts to fill in. No recording (nothing to reset to, no drift check)."""
+        ids = {c: i for i, c in enumerate(CHARA)}
+        ids["Ragna"] = 34
+        p1, p2 = ids.get(body.get("p1")), ids.get(body.get("p2"))
+        if p1 is None or p2 is None:
+            raise ApiError("pick both characters")
+        x1, x2 = body.get("x1"), body.get("x2")
+        if not all(isinstance(x, int) and not isinstance(x, bool) for x in (x1, x2)):
+            raise ApiError("positions must be whole numbers")
+        x1, x2 = (max(-STAGE_HALF, min(STAGE_HALF, x)) for x in (x1, x2))
+        if x1 == x2:
+            raise ApiError("the characters can't stand on the same spot")
+        length = body.get("length", 180)
+        if not isinstance(length, int) or not 1 <= length <= 3600:
+            raise ApiError("length must be 1 to 3600 frames")
+        tension = body.get("tension", 0)
+        if not isinstance(tension, int) or not 0 <= tension <= 10000:
+            raise ApiError("tension must be 0 to 10000")
+        # the most recent game version a situation was saved on (the mod warns when it differs from the running one)
+        build = ""
+        for item in sorted(self.list(), key=lambda x: x.get("folder", ""), reverse=True):
+            if item.get("game_build"):
+                build = item["game_build"]
+                break
+
+        def side(x, other):
+            # neutral standing, as a recorded idle stand looks (enable_flag: everything allowed)
+            return {"state": "CmnActStand", "action_time": 1, "pos": [x, 0], "vel": [0, 0], "pushback": 0,
+                    "facing": "right" if other > x else "left", "hp": 420, "tension": tension, "burst": 15000, "risc": 0,
+                    "can_act": True, "in_hitstun": False, "hitstun": 0, "in_blockstun": False, "blockstun": 0,
+                    "enable_flag": "0xB001716E", "attack_flag": "0x00000000"}
+
+        now = time.localtime()
+        sid = secrets.token_hex(3)
+        n1, n2 = chara_folder(p1), chara_folder(p2)
+        folder = self.situations / n1 / n2 / f"{time.strftime('%Y%m%d_%H%M%S', now)}_{sid}"
+        folder.mkdir(parents=True, exist_ok=False)
+        data = {
+            "schema": SCHEMA, "id": sid, "name": f"{n1} vs {n2} - new {time.strftime('%H:%M', now)}", "notes": "", "tags": [],
+            "created": time.strftime("%Y-%m-%dT%H:%M:%S", now), "game_build": build, "mod_version": VERSION,
+            "characters": {"p1": p1, "p2": p2}, "length_frames": length,
+            # no camera: the mod centres it on the characters, clamped at the walls
+            "start": {"method": "semantic", "frames_before_tag": 0, "stage_relative": True,
+                      "p1": side(x1, x2), "p2": side(x2, x1)},
+            "source": {"kind": "scratch"}, "reset": {"mode": "auto", "after_frames": length},
+            "scripts": {"p1": {"file": f"p1_{n1}.txt", "then": "idle"}, "p2": {"file": f"p2_{n2}.txt", "then": "idle"}},
+        }
+        for k, n in (("p1", n1), ("p2", n2)):
+            text = (f"configs\\ggst.json\n# {n} ({k.upper()}), made from scratch in the companion app.\n"
+                    "# Practising as this character, you take over at the takeover frame; as the CPU, all of it plays,\n"
+                    "# then \"then\" (situation.json, scripts) decides what follows.\n"
+                    "# Directions are relative to this character's facing (6 = forward).\nW1\n")
+            (folder / f"{k}_{n}.txt").write_text(text, encoding="utf-8", newline="\n")
+        self.write_json(folder / "situation.json", data)
+        return self.summary(folder)
 
     def import_zip(self, raw: bytes):
         if len(raw) > MAX_IMPORT:
@@ -551,14 +889,14 @@ def make_handler(lib: Library):
             route = (method, url.path)
             if route == ("GET", "/api/library"):
                 return self.send_json({"version": VERSION, "library": str(lib.root), "exists": lib.root.is_dir(),
-                                       "situations": lib.list(), "decks": lib.list_decks()})
+                                       "situations": lib.list(), "decks": lib.list_decks(),
+                                       "characters": [{"id": i, "name": chara_folder(i)} for i in list(range(len(CHARA))) + [34]]})
             if route == ("GET", "/api/situation"):
                 return self.send_json(lib.detail(q.get("path", "")))
-            if route == ("GET", "/api/rep_events"):
-                return self.send_json({"events": lib.rep_events(q.get("file", ""))})
-            if route == ("GET", "/api/names"):
-                cid = int(q.get("chara", "-1"))
-                return self.send_json({"moves": lib.names.moves(cid), "links": lib.names.links(cid)})
+            if route == ("GET", "/api/game"):
+                return self.send_json(lib.game_status())
+            if route == ("GET", "/api/play_result"):
+                return self.send_json(lib.play_result(int(q.get("time", "0") or 0)))
             if route == ("GET", "/api/export"):
                 data, name = lib.export_zip(q.get("path", ""))
                 self.send_response(HTTPStatus.OK)
@@ -577,15 +915,15 @@ def make_handler(lib: Library):
                 if url.path == "/api/situation/meta":
                     return self.send_json(lib.update_meta(b.get("path", ""), b))
                 if url.path == "/api/situation/script":
-                    return self.send_json(lib.write_script(b.get("path", ""), b.get("key", ""), str(b.get("text", ""))))
+                    return self.send_json(lib.write_script(b.get("path", ""), b.get("key", ""), str(b.get("text", "")), str(b.get("variant") or "")))
+                if url.path == "/api/situation/variant":
+                    return self.send_json(lib.variant(b.get("path", ""), b))
+                if url.path == "/api/situation/new":
+                    return self.send_json(lib.new_situation(b))
+                if url.path == "/api/play":
+                    return self.send_json(lib.play(b.get("path", ""), str(b.get("variant") or "")))
                 if url.path == "/api/situation/delete":
                     return self.send_json(lib.delete(b.get("path", "")))
-                if url.path == "/api/names":
-                    cid, action = b.get("chara"), str(b.get("action", ""))
-                    if not isinstance(cid, int) or not action or not re.fullmatch(r"[A-Za-z0-9_]+", action):
-                        raise ApiError("bad character or action name")
-                    lib.names.set_link(cid, action, str(b.get("notation", "")).strip()[:60])
-                    return self.send_json({"ok": True, "notation": lib.names.lookup(cid, action)[0]})
                 if url.path == "/api/deck":
                     return self.send_json(lib.save_deck(b))
                 if url.path == "/api/deck/delete":

@@ -67,7 +67,9 @@ std::string localTime(const char *fmt) {
 
 std::wstring widen(const std::string &s) { return std::wstring(s.begin(), s.end()); }
 
-events::EvFrame readFrame(asw_engine *engine) {
+} // namespace
+
+events::EvFrame event_log::readFrame(asw_engine *engine) {
   events::EvFrame f;
   f.game_frame = engine->GameFrame;
   f.frame = engine->GameFrame;
@@ -100,6 +102,8 @@ events::EvFrame readFrame(asw_engine *engine) {
   }
   return f;
 }
+
+namespace {
 
 std::wstring feedText(const events::Event &e, const std::array<const char *, 2> &names) {
   const std::wstring who = widen(names[e.side]);
@@ -206,26 +210,10 @@ std::string event_log::endRep(std::vector<events::Event> *events_out) {
   }
   extractor.reset();
   auto evs = std::move(rep.events);
-  const int you = rep.you_side;
-  const std::string id = rep.id;
   rep = Rep{};
   std::stable_sort(evs.begin(), evs.end(), [](const events::Event &a, const events::Event &b) { return a.frame < b.frame; });
-  if (events_out) *events_out = evs;
-
-  static int counter = 0;
-  const std::string rel = std::format("reps/{}_{}_{}.jsonl", localTime("%Y%m%d_%H%M%S"), id.empty() ? "rep" : id, ++counter);
-  const fs::path path = workingDir() / "StriveFrameViewer_library" / rel;
-  std::error_code ec;
-  fs::create_directories(path.parent_path(), ec);
-  std::ofstream out(path, std::ios::out | std::ios::trunc);
-  if (!out) {
-    send<LogLevel::Warning>(STR("[events] could not write {}\n"), path.wstring());
-    return "";
-  }
-  const std::array<const char *, 2> names = you == 0 ? std::array<const char *, 2>{"you", "opponent"}
-                                                     : std::array<const char *, 2>{"opponent", "you"};
-  for (const auto &e : evs) out << events::toJson(e, names) << '\n';
-  return rel;
+  if (events_out) *events_out = std::move(evs);
+  return ""; // reps aren't saved any more (the user found it excessive): the events only feed the grade
 }
 
 std::wstring event_log::toggleFeed() {

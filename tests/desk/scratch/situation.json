@@ -1,0 +1,22 @@
+{
+  "schema": 4,
+  "id": "20ae84",
+  "name": "Johnny vs Elphelt - new 20:09",
+  "notes": "",
+  "tags": [],
+  "created": "2026-12-18T20:09:10",
+  "game_build": "",
+  "mod_version": "0.1.0",
+  "characters": {"p1": 24, "p2": 25},
+  "length_frames": 120,
+  "start": {
+    "method": "semantic",
+    "frames_before_tag": 0,
+    "stage_relative": true,
+    "p1": {"state": "CmnActStand", "action_time": 1, "pos": [-300000, 0], "vel": [0, 0], "pushback": 0, "facing": "right", "hp": 420, "tension": 5000, "burst": 15000, "risc": 0, "can_act": true, "in_hitstun": false, "hitstun": 0, "in_blockstun": false, "blockstun": 0, "enable_flag": "0xB001716E", "attack_flag": "0x00000000"},
+    "p2": {"state": "CmnActStand", "action_time": 1, "pos": [200000, 0], "vel": [0, 0], "pushback": 0, "facing": "left", "hp": 420, "tension": 5000, "burst": 15000, "risc": 0, "can_act": true, "in_hitstun": false, "hitstun": 0, "in_blockstun": false, "blockstun": 0, "enable_flag": "0xB001716E", "attack_flag": "0x00000000"}
+  },
+  "source": {"kind": "scratch"},
+  "reset": {"mode": "auto", "after_frames": 120},
+  "scripts": {"p1": {"file": "p1_Johnny.txt", "then": "idle"}, "p2": {"file": "p2_Elphelt.txt", "then": "idle"}}
+}

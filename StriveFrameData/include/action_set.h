@@ -1,5 +1,7 @@
 #pragma once
 
+#include "chara_state.h"
+
 #include <array>
 #include <climits>
 #include <cstdint>
@@ -67,6 +69,12 @@ struct SideState {
   // allowed-action masks (asw_player +0x6370 / +0x636C)
   bool has_enable = false;
   unsigned enable_flag = 0, attack_flag = 0;
+  // frames left frozen by a hit or block (asw_entity +0x288). A rebuild always writes it (0 without one): left alone, a
+  // rep restarted mid-hit carried its hitstop into the next rep's first frames (found 19 Dec 2026)
+  bool has_hitstop = false;
+  int hitstop = 0;
+  // values only this character has (Happy Chaos's bullets...): chara_state.h, one file per character in src/chara/
+  charastate::Values chara_values;
 };
 
 // Camera and stage on a frame, in camera units (1/1000 of position units)
@@ -114,8 +122,9 @@ std::wstring rebuild(const RebuildSpec &spec);
 // "<dump csv file name> <row>". Both characters must match the row's characters (either slot order).
 std::wstring rebuildFromFile();
 
-// After every simulated frame (training mode). Safety net for rebuilt actions that reach their end without changing:
-// request CmnActStand through the game's own request function (RVA 0xC47840).
+// After every simulated frame (training mode). Counts settled frames (settled()), and is the safety net for rebuilt
+// actions that reach their end without changing: request CmnActStand through the game's own request function
+// (RVA 0xC47840).
 void afterFrame();
 
 // Input playback after a rebuild
@@ -123,6 +132,24 @@ bool playing();
 void stopPlayback();
 // frames simulated since the last rebuild (0 on the rebuilt frame), or -1 if nothing was rebuilt in this battle
 int framesSinceRebuild();
+// position units the last rebuild moved both characters by, past the stage shift, because this stage's camera stops
+// short of where the recording had it (0 almost always; see rebuild). The drift check takes it off live positions.
+int positionShift();
+
+// Both characters have settled for SETTLE_FRAMES frames in a row: on the ground, able to act, out of stun, hitstop and
+// slowdown, with no object alive that has a hitbox (counted after every frame by afterFrame). A rep waits for this
+// before its rebuild, so nothing from what was playing before (a press still in the buffer, a projectile, RC slowdown,
+// a stage transition, a block still running) carries into it. docs/REBUILD_AND_DRIFT.md
+constexpr int SETTLE_FRAMES = 10; // longer than the game's input buffer, so a buffered press comes out first
+bool settled();
+// what's keeping them from settling, for the log ("" when settled)
+std::wstring unsettledReason();
+
+// Both characters' memory just after the last rebuild (each asw_player's first PLAYER_SNAPSHOT_BYTES, as the F10
+// recorder's p1_player / p2_player regions), by loaded side; empty if it couldn't be read. Drift dumps keep it for
+// tools/debug/memory_diff.py: what the rebuild doesn't put back shows up as a difference between two reps.
+constexpr size_t PLAYER_SNAPSHOT_BYTES = 0x109A0;
+const std::vector<uint8_t> &rebuildSnapshot(int side);
 // from UpdateBattleInput while playing(): the RECFLG for this analyzer
 uint16_t onInput(const asw_inputs *analyzer, uint16_t rec_flag);
 

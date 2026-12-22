@@ -220,6 +220,11 @@ void json() {
   CHECK(j == "\"result\": \"pass\", \"conditions\": [{\"status\": \"pass\", \"frame\": null, \"what\": \"not: opponent's attack hits\", \"reason\": \"\"}, "
              "{\"status\": \"skipped\", \"frame\": null, \"what\": \"your dash\", \"reason\": \"only when mixup 1 picks option 2\"}]");
   CHECK(describe(cs[0]) == "not: opponent's attack hits");
+  CHECK(describe(cs[0], "Elphelt") == "not: Elphelt's attack hits");
+  // a throw connects; a move that only has "Throw" inside its name (Johnny's card, ThrowCard_A) hits
+  const auto tc = conds(R"([{"event": "hit", "attacker": "opponent", "actions": ["NmlAtkThrow"]}, {"event": "hit", "attacker": "opponent", "actions": ["ThrowCard_A"]}])");
+  CHECK(describe(tc[0], "Johnny") == "Johnny's NmlAtkThrow connects");
+  CHECK(describe(tc[1], "Johnny") == "Johnny's ThrowCard_A hits");
 }
 
 } // namespace

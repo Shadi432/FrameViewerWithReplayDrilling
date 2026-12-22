@@ -3,6 +3,7 @@
 // mirror matches, the remembered side, and converting schema 3 and 2 situations (files, folder, decks, reps.jsonl).
 #include "../../StriveFrameData/src/situation.cpp"
 #include "../../StriveFrameData/src/eddie.cpp"
+#include "../../StriveFrameData/src/training_settings.cpp"
 #include "event_log_stub.h"
 #include <cassert>
 #include <iostream>
@@ -21,6 +22,10 @@ InputHistory readHistory(asw_engine *, int) { return {}; }
 bool rebuildable(const SideState &) { return true; }
 std::wstring rebuild(const RebuildSpec &spec) { last_spec = spec; fake_f = 0; return L""; }
 int framesSinceRebuild() { return fake_f; }
+int positionShift() { return 0; }
+bool settled() { return true; }
+std::wstring unsettledReason() { return L""; }
+const std::vector<uint8_t> &rebuildSnapshot(int) { static std::vector<uint8_t> none; return none; }
 void stopPlayback() {}
 } // namespace actionset
 
@@ -141,7 +146,7 @@ int main() {
   std::cerr << "per-side settings ok\n";
 
   // ---- 4. in training: the library lists the matchup whichever slots the characters are in, unlabelled; Enter
-  // loads it as your character; reps.jsonl says which side you played
+  // loads it as your character
   game_mode = GAME_MODE_TRAINING;
   for (const auto &[c0, c1, side, want_slot] : {std::tuple{0, 24, 1, 1}, std::tuple{24, 0, 0, 1}, std::tuple{24, 0, 1, 0}}) {
     situation::stop();
@@ -159,10 +164,7 @@ int main() {
     fake_f = 5;
     situation::close();
   }
-  {
-    const std::string reps = readText(libraryDir() / "reps.jsonl");
-    assert(reps.find("\"as\": \"p2\"") != std::string::npos && reps.find("\"as\": \"p1\"") != std::string::npos);
-  }
+  assert(!fs::exists(libraryDir() / "reps.jsonl")); // reps aren't saved
   // the library starts on the side of the character practised last, unless Y was pressed
   situation::stop();
   assert(practiseAs().at(0) == 0); // the last load was as Sol

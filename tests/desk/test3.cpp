@@ -2,6 +2,7 @@
 #include "../../StriveFrameData/src/situation.cpp"
 #include "event_log_stub.h"
 #include "../../StriveFrameData/src/eddie.cpp"
+#include "../../StriveFrameData/src/training_settings.cpp"
 #include <cassert>
 #include <iostream>
 static std::vector<uint8_t> engine_mem(0x20000), p1(0x11000), p2(0x11000);
@@ -16,6 +17,10 @@ InputHistory readHistory(asw_engine *, int) { return {}; }
 bool rebuildable(const SideState &s) { return s.state != "Busy"; }
 std::wstring rebuild(const RebuildSpec &) { ++rebuilds; return L""; }
 int framesSinceRebuild() { return 0; }
+int positionShift() { return 0; }
+bool settled() { return true; }
+std::wstring unsettledReason() { return L""; }
+const std::vector<uint8_t> &rebuildSnapshot(int) { static std::vector<uint8_t> none; return none; }
 void stopPlayback() {}
 }
 void save(int base, const char *name) {

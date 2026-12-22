@@ -14,6 +14,13 @@ The companion app's combo console and timeline use two kinds of move data:
 1. Measure the character (below), then `python tools/movedata/seed_moves.py Johnny` starts the move file: every
    measured cancel as a draft line (`"draft": true`), supers and throws with a `"test"` note. Running it again only
    adds moves that aren't in the file yet; what you've edited is never touched.
+   To label a character before measuring anything, `seed_moves.py Elphelt --blank` starts the file from the move
+   list instead: every move's input and no cancels.
+   Cancels can be added without editing JSON: `python tools/movedata/label_cancel.py --character Elphelt --move
+   214S` asks what you press to cancel it (a button during a move with follow-ups is the follow-up: S during 214S is
+   214S~S) and the frames on hit, block and whiff, then writes the line. Move names come from the character's notation
+   list, `tools/companion/data/notation/<Character>.json`, made once per game from Dustloop's data with
+   `make_notation.py` (run it again only when that data is pulled again).
 2. In training mode, try each line in game (frame bar on), fix the window or the contexts, and delete `"draft"` once
    it's right. Add the follow-ups the measurer didn't try, and remove the ones that don't exist. A move's `"input"` is
    what the combo console writes for it (Eddienput: `[6] D ]6[` is forward throw).

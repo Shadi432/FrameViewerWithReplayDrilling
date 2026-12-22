@@ -6,6 +6,7 @@
 #include "json_lite.h"
 #include "eddie.h"
 #include "grading.h"
+#include "training_settings.h"
 #include "version.h"
 
 #include <DynamicOutput/Output.hpp>
@@ -42,15 +43,17 @@ namespace {
 //   reference, from one point of view. 2: inputs inline in the JSON. 2 and 3 are converted to 4 when the library opens.
 constexpr int SCHEMA = 4;
 constexpr int OLDEST_MIGRATABLE = 2;
-constexpr const char *GAME_BUILD = "ragna-83527752"; // Steam, Dec 2026 patch (exe size); checked on load, warns only
 constexpr int MAX_TAG_FRAMES = 6 * 60;               // a situation runs at most 6 s past the tagged frame
 constexpr int CONTEXT_BEFORE = 60;                   // context.csv starts up to 1 s before the start frame
 constexpr size_t BUFFER_FRAMES = actionset::MAX_MOVE_BACK + MAX_TAG_FRAMES + CONTEXT_BEFORE + 4;
 constexpr int RESET_GRACE = 30;                      // auto-reset this long after the span ends
+constexpr int SETTLE_MAX = 120;                      // a rep waits at most this long for both characters to settle
 // A button pressed this recently before the start frame may still be waiting in the game's input buffer. The rebuild
 // can't restore that wait (found 13 Dec 2026: a 5C pressed during the round-start lock came out 5 frames late), so a
 // start frame needs this many press-free frames before it, and the press is replayed as a recorded input instead.
 constexpr int PRESS_WINDOW = 6;
+constexpr int START_FORWARD = 60; // finishTag: how far after the tag the start may move when nothing before it works
+constexpr int MIN_LENGTH = 30;    // ... leaving at least this many frames to play
 constexpr uint16_t BUTTON_BITS = 0xFFF0;
 constexpr int ROUND_TIMER_FULL = 99 * 60; // asw_state::TimerFrames at the start of a round
 
@@ -71,6 +74,26 @@ const char *charaName(int id) {
 std::string charaFolder(int id) {
   const char *n = charaName(id);
   return n ? std::string(n) : "Chara" + std::to_string(id);
+}
+
+int64_t unixNow() {
+  return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// wide to UTF-8 (notices written back for the companion app)
+std::string narrow(const std::wstring &w) {
+  std::string out;
+  for (size_t i = 0; i < w.size(); ++i) {
+    unsigned cp = static_cast<unsigned>(w[i]);
+    if (sizeof(wchar_t) == 2 && cp >= 0xD800 && cp < 0xDC00 && i + 1 < w.size()) {
+      cp = 0x10000 + ((cp - 0xD800) << 10) + (static_cast<unsigned>(w[++i]) - 0xDC00);
+    }
+    if (cp < 0x80) out += static_cast<char>(cp);
+    else if (cp < 0x800) { out += static_cast<char>(0xC0 | (cp >> 6)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
+    else if (cp < 0x10000) { out += static_cast<char>(0xE0 | (cp >> 12)); out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
+    else { out += static_cast<char>(0xF0 | (cp >> 18)); out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F)); out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
+  }
+  return out;
 }
 
 // UTF-8 to wide (names and notes edited in the companion app can hold any character)
@@ -271,16 +294,20 @@ bool parseHistory(const std::string &s, InputHistory &out) {
 std::string sideJson(const SideState &s, int stage_mid, const char *indent) {
   std::string flags;
   for (size_t i = 0; i < s.flags.size(); ++i) flags += (i ? ", " : "") + jsonlite::quote(hex(s.flags[i], 8));
+  // this character's own values (chara_state.h), only for characters that have some
+  std::string chara;
+  for (const auto &[name, value] : s.chara_values) chara += (chara.empty() ? "" : ", ") + jsonlite::quote(name) + ": " + std::to_string(value);
+  if (!chara.empty()) chara = std::format(",\n{}  \"chara\": {{ {} }}", indent, chara);
   return std::format(
-      "{{\n{0}  \"state\": {1}, \"action_time\": {2},\n"
+      "{{\n{0}  \"state\": {1}, \"action_time\": {2}, \"hitstop\": {21},\n"
       "{0}  \"pos\": [{3}, {4}], \"vel\": [{5}, {6}], \"pushback\": {7}, \"facing\": \"{8}\",\n"
       "{0}  \"hp\": {9}, \"tension\": {10}, \"burst\": {11}, \"risc\": {12},\n"
       "{0}  \"can_act\": {13}, \"in_hitstun\": {14}, \"hitstun\": {15}, \"in_blockstun\": {16}, \"blockstun\": {17},\n"
-      "{0}  \"enable_flag\": \"{18}\", \"attack_flag\": \"{19}\", \"flags\": [{20}]\n{0}}}",
+      "{0}  \"enable_flag\": \"{18}\", \"attack_flag\": \"{19}\", \"flags\": [{20}]{22}\n{0}}}",
       indent, jsonlite::quote(s.state), s.action_time, s.pos_x - stage_mid * 1000, s.pos_y, s.vel_x, s.vel_y, s.pushback,
       s.facing ? "left" : "right", s.hp, s.tension, s.burst, s.risc, s.can_act ? "true" : "false",
       s.in_hitstun ? "true" : "false", s.hitstun, s.in_blockstun ? "true" : "false", s.blockstun, hex(s.enable_flag, 8),
-      hex(s.attack_flag, 8), flags);
+      hex(s.attack_flag, 8), flags, s.hitstop, chara);
 }
 
 unsigned hexValue(const jsonlite::Value &v) {
@@ -299,6 +326,8 @@ bool parseSide(const jsonlite::Value &v, int chara, SideState &s, std::string &e
   s.chara = chara;
   s.state = v["state"].asString();
   s.action_time = static_cast<int>(v["action_time"].asInt(1));
+  s.has_hitstop = v["hitstop"].isNumber(); // situations saved before 19 Dec 2026: worked out from context.csv (loadFile)
+  s.hitstop = static_cast<int>(v["hitstop"].asInt());
   s.pos_x = static_cast<int>(v["pos"].at(0).asInt());
   s.pos_y = static_cast<int>(v["pos"].at(1).asInt());
   s.vel_x = static_cast<int>(v["vel"].at(0).asInt());
@@ -320,6 +349,7 @@ bool parseSide(const jsonlite::Value &v, int chara, SideState &s, std::string &e
   s.attack_flag = hexValue(v["attack_flag"]);
   s.has_flags = v["flags"].size() == s.flags.size();
   for (size_t i = 0; s.has_flags && i < s.flags.size(); ++i) s.flags[i] = hexValue(v["flags"].at(i));
+  for (const auto &[name, value] : v["chara"].obj) s.chara_values[name] = static_cast<int>(value.asInt());
   return true;
 }
 
@@ -346,6 +376,7 @@ struct Tag {
 } tag;
 
 std::wstring pending_notice;
+void *battle_state = nullptr; // the battle game state object, from afterFrame (training_settings.h reads through it)
 
 void notice(std::wstring text) { pending_notice = std::move(text); }
 
@@ -382,9 +413,12 @@ struct Loaded {
   fs::path folder;
   std::string id, name, created, option_name = "As played";
   int you_slot = 0;                    // 0 = you were P1 in the recording, 1 = P2
+  std::string variant;                 // "" = the recording; else the id of an entry in "variants"
   std::array<std::string, 2> files;    // the two scripts, by recorded slot
   int you_chara = -1, opp_chara = -1;
   int lead_in = 0;    // frames played from the start frame to the tagged frame
+  bool takeover = true; // false: nobody takes over, both characters play their scripts (start.takeover / a variant's)
+  int source_stage_mid = 0; // the recorded stage's middle (source.stage_mid): positions are saved relative to it
   int length = 0;     // frames after the tagged frame
   bool auto_reset = true;
   bool build_mismatch = false;
@@ -472,6 +506,8 @@ void loadContext(const fs::path &path, std::vector<std::array<Loaded::Pose, 2>> 
 
 struct Session {
   bool active = false;
+  bool stopped = false; // H: playback stopped, the situation stays loaded (F9 plays it again, H again closes it)
+  int64_t loaded_at = 0; // unix time the files were last (re)loaded, for the app's "loaded in the game"
   Loaded sit;
   int reps = 0;
   // drift check for the current rep
@@ -483,14 +519,36 @@ struct Session {
   std::wstring last_grade; // the previous rep's grade, for the notice
   int drift_frame = -1;   // first frame that didn't match while it should have
   std::wstring drift_text;
+  // drift dump: every frame of this rep and the previous one with everything the mod reads, written to
+  // StriveFrameViewer_library/debug when a rep drifts (writeDriftDump)
+  struct TraceRow {
+    int frame = 0;
+    std::array<SideState, 2> side; // [0] you, [1] the opponent
+    CameraState camera;
+    std::array<uint32_t, 2> history{}; // hash of each side's input buffers
+    int shift = 0;                     // actionset::positionShift() for this rep
+  };
+  std::vector<TraceRow> trace, prev_trace;
+  std::string trace_id;        // situation and variant the traces belong to
+  int prev_drift = -2;         // the previous rep's drift frame (-1 clean, -2 no previous rep)
+  int dumps = 0;               // drift dumps written since the situation was loaded (at most 3)
+  std::array<std::vector<uint8_t>, 2> snap, prev_snap; // memory as rebuilt ([0] you, [1] the opponent), for the dump
+  // a rep is due but waits for both characters to settle (actionset::settled): afterFrame starts it when they have
+  bool settling = false;
+  // the dummy's counterattack settings from before this situation turned them off (put back on H, training_settings.h)
+  std::optional<trainingsettings::Counters> counters;
+  bool dummy_guard = false; // the dummy's Guard setting looked on at the last rep start (statusLine warns)
+  int settle_frames = 0;
 } session;
 
 // Library overlay: one matchup folder, read when opened (so 100+ situations elsewhere cost nothing)
 struct Entry {
   fs::path folder;
+  std::string variant; // "" = the recording
   std::string name, created;
   int lead_in = 0, length = 0;
   std::string error; // why it can't be loaded ("" if fine)
+  int variants = 0;  // the original: how many variants it has (Enter shows them to pick from)
 };
 struct Library {
   bool open = false;
@@ -504,6 +562,10 @@ struct Library {
   int view = 0;
   std::vector<Entry> entries;            // the current view
   int cursor = 0;
+  // picking a version: Enter on a situation with variants lists the original and its variants (Left goes back)
+  bool picking = false;
+  std::string picking_name;
+  int picking_from = 0;                  // the cursor to go back to
 } library;
 
 // Decks (Phase 7): StriveFrameViewer_library/decks/<name>.json = {"name": "...", "situations": ["You/Opp/folder", ...]},
@@ -529,7 +591,10 @@ void loadDecks() {
     Library::View view{name, {}};
     for (const auto &rel : items) {
       for (size_t i = 0; i < library.all.size(); ++i) {
-        if (library.all[i].folder.lexically_relative(base).generic_string() == rel) view.items.push_back(i);
+        // a deck names a situation ("P1/P2/folder", the recording) or one of its variants ("P1/P2/folder#id")
+        const std::string here = library.all[i].folder.lexically_relative(base).generic_string() +
+                                 (library.all[i].variant.empty() ? "" : "#" + library.all[i].variant);
+        if (here == rel) view.items.push_back(i);
       }
     }
     if (!view.items.empty()) library.views.push_back(std::move(view));
@@ -541,11 +606,18 @@ std::string last_view = "All"; // the panel reopens on the deck used last
 void showView(int view) {
   library.view = view;
   last_view = library.views[view].name;
+  library.picking = false;
   library.entries.clear();
-  for (size_t i : library.views[view].items) library.entries.push_back(library.all[i]);
+  // All lists each situation once (its variants are picked after Enter); a deck lists what it holds
+  for (size_t i : library.views[view].items) {
+    if (view == 0 && !library.all[i].variant.empty()) continue;
+    library.entries.push_back(library.all[i]);
+  }
   library.cursor = 0;
   for (size_t i = 0; i < library.entries.size(); ++i) {
-    if (session.active && library.entries[i].folder == session.sit.folder) library.cursor = static_cast<int>(i);
+    if (session.active && library.entries[i].folder == session.sit.folder &&
+        (library.entries[i].variant == session.sit.variant || library.entries[i].variants > 0))
+      library.cursor = static_cast<int>(i);
   }
 }
 
@@ -666,7 +738,18 @@ int slotFor(const std::array<int, 2> &chara, int you, int opp, int side) {
   return -1;
 }
 
-bool loadFile(const fs::path &folder, Loaded &out, std::string &error, int you_slot) {
+// the variants of a situation, in order: (id, name). Each variant (made in the app) can override the scripts, the CPU
+// settings, the grading conditions, the takeover frame and the length; the top level is the recording.
+std::vector<std::pair<std::string, std::string>> variantList(const jsonlite::Value &root) {
+  std::vector<std::pair<std::string, std::string>> out;
+  for (const auto &v : root["variants"].arr) {
+    const std::string id = v["id"].asString();
+    if (!id.empty()) out.emplace_back(id, v["name"].asString(id));
+  }
+  return out;
+}
+
+bool loadFile(const fs::path &folder, Loaded &out, std::string &error, int you_slot, const std::string &variant = "") {
   jsonlite::Value root;
   const std::string text = readText(folder / "situation.json");
   if (text.empty()) {
@@ -683,11 +766,24 @@ bool loadFile(const fs::path &folder, Loaded &out, std::string &error, int you_s
   }
   const int you = you_slot, opp = 1 - you_slot;
   const char *yk = slotKey(you), *ok = slotKey(opp);
+  // a variant's own values win over the recording's
+  const jsonlite::Value *var = nullptr;
+  for (const auto &v : root["variants"].arr) {
+    if (!variant.empty() && v["id"].asString() == variant) var = &v;
+  }
+  if (!variant.empty() && !var) {
+    error = "no variant " + variant;
+    return false;
+  }
+  const auto &scripts_json = var && (*var)["scripts"].isObject() ? (*var)["scripts"] : root["scripts"];
+  const auto &practise_json = var && (*var)["practise"].isObject() ? (*var)["practise"] : root["practise"];
   out = Loaded{};
   out.folder = folder;
   out.you_slot = you;
+  out.variant = variant;
   out.id = root["id"].asString();
   out.name = root["name"].asString(folder.filename().string());
+  if (var) out.name += " - " + (*var)["name"].asString(variant);
   out.created = root["created"].asString();
   out.you_chara = static_cast<int>(root["characters"][yk].asInt(-1));
   out.opp_chara = static_cast<int>(root["characters"][ok].asInt(-1));
@@ -695,6 +791,10 @@ bool loadFile(const fs::path &folder, Loaded &out, std::string &error, int you_s
   const auto &start = root["start"];
   out.lead_in = static_cast<int>(start["frames_before_tag"].asInt(-1));
   out.length = static_cast<int>(root["length_frames"].asInt(-1));
+  if (var && (*var)["frames_before_tag"].isNumber()) out.lead_in = static_cast<int>((*var)["frames_before_tag"].asInt());
+  if (var && (*var)["length_frames"].isNumber()) out.length = static_cast<int>((*var)["length_frames"].asInt());
+  out.takeover = start["takeover"].asBool(true);
+  if (var && (*var)["takeover"].isBool()) out.takeover = (*var)["takeover"].asBool();
   out.auto_reset = root["reset"]["mode"].asString("auto") == "auto";
   if (out.lead_in < 0 || out.length < 0) {
     error = "frames_before_tag / length_frames missing";
@@ -708,6 +808,7 @@ bool loadFile(const fs::path &folder, Loaded &out, std::string &error, int you_s
   const auto &cam = start["camera"];
   spec.camera.stage_recorded = true;
   spec.camera.stage_mid = 0;
+  out.source_stage_mid = static_cast<int>(root["source"]["stage_mid"].asInt(0));
   spec.camera.recorded = cam.isObject();
   spec.camera.center = static_cast<int>(cam["center"].asInt());
   spec.camera.left = static_cast<int>(cam["left"].asInt());
@@ -717,7 +818,7 @@ bool loadFile(const fs::path &folder, Loaded &out, std::string &error, int you_s
 
   // the CPU's settings live with its script: what it does once the script runs out (idle, block / crouch_block = hold
   // back / down-back facing-relative, dummy = the training dummy's own behaviour), and names for its mixup options
-  const auto &cpu = root["scripts"][ok];
+  const auto &cpu = scripts_json[ok];
   const std::string then = cpu["then"].asString("idle");
   if (then == "idle") out.then_input = 0;
   else if (then == "block") out.then_input = BACK;
@@ -737,7 +838,7 @@ bool loadFile(const fs::path &folder, Loaded &out, std::string &error, int you_s
   out.mtime = fs::last_write_time(folder / "situation.json", ec);
   std::array<eddie::Script, 2> scripts;
   for (int k = 0; k < 2; ++k) {
-    const std::string file = root["scripts"][slotKey(k)]["file"].asString();
+    const std::string file = scripts_json[slotKey(k)]["file"].asString();
     out.files[k] = file;
     std::ifstream f(folder / file, std::ios::binary);
     if (file.empty() || !f) {
@@ -774,9 +875,21 @@ bool loadFile(const fs::path &folder, Loaded &out, std::string &error, int you_s
     error.clear();
   }
   // drill grading: the conditions for practising as this character
-  if (!grading::parse(root["practise"][yk]["success"], out.mixup_names, out.success, error)) return false;
+  if (!grading::parse(practise_json[yk]["success"], out.mixup_names, out.success, error)) return false;
 
   loadContext(folder / "context.csv", out.context, you);
+  // saved before hitstop was: work it out from the recording. A frame with hitstop h is followed by h - 1 frames with
+  // the same state and action time (checked in F10 recordings, 19 Dec 2026: 16 then 15 frozen frames)
+  for (int k = 0; k < 2; ++k) {
+    SideState &side = spec.side[k];
+    if (side.has_hitstop) continue;
+    int frozen = 0;
+    while (frozen + 1 < static_cast<int>(out.context.size()) && out.context[frozen + 1][k].state == side.state &&
+           out.context[frozen + 1][k].action_time == side.action_time)
+      ++frozen;
+    side.hitstop = frozen > 0 ? frozen + 1 : 0;
+    side.has_hitstop = true;
+  }
   spec.inputs_relative = true;
   spec.label = widen(out.name);
   return true;
@@ -1083,7 +1196,8 @@ int buildRepInputs(Loaded &sit, std::vector<int> &chosen, std::vector<int> &star
   for (size_t i = 0; i < spec.inputs.size(); ++i) {
     spec.inputs[i] = {i < you.size() ? you[i] : uint16_t{0}, i < opp.size() ? opp[i] : uint16_t{0}};
   }
-  spec.live_from = {sit.lead_in, sit.then_dummy ? static_cast<int>(opp_len) : INT_MAX};
+  // no takeover: your character plays its whole script too (the pad never takes over)
+  spec.live_from = {sit.takeover ? sit.lead_in : INT_MAX, sit.then_dummy ? static_cast<int>(opp_len) : INT_MAX};
 
   int edit_from = INT_MAX;
   if (sit.rec_you.empty() && sit.rec_opp.empty()) return edit_from;
@@ -1138,7 +1252,7 @@ std::wstring gradeText(const grading::Grade &g) {
     text = std::format(L"PASS {}/{}", pass, counted);
   } else {
     const auto &c = session.sit.success[g.first_fail];
-    text = std::format(L"FAIL {}/{}: {} ({})", pass, counted, widen(c.label.empty() ? grading::describe(c) : c.label),
+    text = std::format(L"FAIL {}/{}: {} ({})", pass, counted, widen(c.label.empty() ? grading::describe(c, charaFolder(session.sit.opp_chara)) : c.label),
                        widen(g.results[g.first_fail].reason));
   }
   if (session.drift_frame >= 0) text += L"  [drifted: grade may be off]";
@@ -1169,35 +1283,24 @@ void logRep(const char *how) {
     event_log::discardRep();
     return;
   }
-  // the rep's events (event_log.h), written to their own file; reps.jsonl points to it
+  // the rep's events (event_log.h) feed the grade. Reps aren't saved: the notice in game is the record
   std::vector<events::Event> evs;
-  const std::string events_file = event_log::endRep(&evs);
+  event_log::endRep(&evs);
   const grading::Grade grade = grading::evaluate(session.sit.success, evs, repInfo());
   session.last_grade = gradeText(grade);
   if (grade.graded) send<LogLevel::Verbose>(STR("[situation] rep {}: {}\n"), session.reps, session.last_grade);
-  std::error_code ec;
-  fs::create_directories(libraryDir(), ec);
-  std::ofstream f(libraryDir() / "reps.jsonl", std::ios::app);
-  if (!f) return;
-  const fs::path rel = session.sit.folder.lexically_relative(libraryDir() / "situations");
-  f << "{\"time\": " << jsonlite::quote(localTime("%Y-%m-%dT%H:%M:%S")) << ", \"situation\": " << jsonlite::quote(session.sit.id)
-    << ", \"path\": " << jsonlite::quote(rel.generic_string()) << ", \"as\": \"" << slotKey(session.sit.you_slot) << "\", \"option\": " << jsonlite::quote(session.sit.option_name) << ", \"frames\": " << frames
-    << ", \"live_frames\": " << std::max(0, frames - session.sit.lead_in) << ", \"end\": \"" << how << "\""
-    << ", \"drift_frame\": " << (session.drift_frame >= 0 ? std::to_string(session.drift_frame) : std::string("null"));
-  // which option each mixup in the CPU's script picked (1-based, -1 = skipped), for ratio stats later
-  bool any_mix = false;
-  for (int c : session.chosen) any_mix |= c != 0;
-  if (session.chosen.size() > 1 || any_mix) {
-    f << ", \"mixups\": [";
-    for (size_t i = 0; i < session.chosen.size(); ++i) f << (i ? ", " : "") << (session.chosen[i] < 0 ? -1 : session.chosen[i] + 1);
-    f << "]";
-  }
-  if (!events_file.empty()) f << ", \"events\": " << jsonlite::quote(events_file);
-  if (grade.graded) f << ", " << grading::toJson(grade, session.sit.success);
-  f << "}\n";
+  (void)how;
 }
 
-std::wstring startRep() {
+// puts back the counterattack settings startRep turned off (H, closing, a rep that couldn't start)
+void restoreCounters() {
+  if (session.counters) trainingsettings::writeCounters(battle_state, *session.counters);
+  session.counters.reset();
+}
+
+// settle_first: wait for both characters to settle before the rebuild (actionset::settled); afterFrame calls this
+// again with false when they have, or after SETTLE_MAX frames
+std::wstring startRep(bool settle_first = true) {
   auto *engine = asw_engine::get();
   if (!engine || !engine->players[0].entity || !engine->players[1].entity) return L"No battle";
   auto &sit = session.sit;
@@ -1209,12 +1312,46 @@ std::wstring startRep() {
            std::format(L" with you on P{} (Y switches)", you_side + 1);
   }
   sit.spec.map0 = you_side;
+  if (settle_first && !actionset::settled()) {
+    // let what was playing finish first (a press in the buffer, a projectile, a block, slowdown): nothing is fed
+    // meanwhile, you have the pad, the dummy does what training mode tells it
+    actionset::stopPlayback();
+    session.settling = true;
+    session.settle_frames = 0;
+    session.checking = false;
+    return L"";
+  }
+  session.settling = false;
+  // the dummy guarding on its own overrides its script (DRIFT_DIARY 6, 12): read while training mode still controls it
+  const auto *dummy = engine->players[1 - you_side].entity;
+  session.dummy_guard = dummy->training_guard && dummy->training_guard2;
+  // the dummy's counterattacks do moves the script doesn't have: off while the situation plays (DRIFT_DIARY 14)
+  if (!session.counters) {
+    session.counters = trainingsettings::readCounters(battle_state);
+    if (session.counters) trainingsettings::writeCounters(battle_state, {});
+  }
+  // the drift dump compares this rep with the previous one of the same situation
+  const std::string tid = sit.id + "#" + sit.variant;
+  if (session.trace_id == tid && !session.trace.empty()) {
+    session.prev_trace = std::move(session.trace);
+    session.prev_drift = session.drift_frame;
+    session.prev_snap = std::move(session.snap);
+  } else {
+    session.prev_trace.clear();
+    session.prev_drift = -2;
+    session.dumps = 0;
+    session.prev_snap = {};
+  }
+  session.trace.clear();
+  session.trace_id = tid;
   session.edit_from = buildRepInputs(sit, session.chosen, session.part_starts);
   const std::wstring error = actionset::rebuild(sit.spec);
   if (!error.empty()) {
     session.active = false;
+    restoreCounters();
     return error;
   }
+  session.snap = {actionset::rebuildSnapshot(you_side), actionset::rebuildSnapshot(1 - you_side)};
   event_log::beginRep(you_side, sit.id);
   session.horizon = grading::horizon(sit.success, repInfo());
   session.checking = !sit.context.empty();
@@ -1222,6 +1359,113 @@ std::wstring startRep() {
   session.drift_text.clear();
   ++session.reps;
   return L"";
+}
+
+// ---- drift dump ----------------------------------------------------------------------------------------------------
+//
+// Every frame of a rep (up to the end of context.csv plus 60), with every field the mod reads for both characters, the
+// camera, and a hash of each side's input buffers. When a rep drifts, this rep up to the drift and the whole previous
+// rep go to StriveFrameViewer_library/debug/drift_<time>_<situation folder>.csv, with the recorded state, action time
+// and position next to this rep's frames. Diffing the two reps (or a rep against the recording) shows the first field
+// that differs, often frames before the state does. At most 3 dumps per load of a situation. See docs/DEBUGGING.md.
+
+uint32_t fnv1a(const uint8_t *p, size_t n) {
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 16777619u;
+  return h;
+}
+
+void traceFrame(asw_engine *engine) {
+  const int f = actionset::framesSinceRebuild();
+  if (f < 0 || session.trace.size() > session.sit.context.size() + 60 || session.trace.size() > 4000) return;
+  if (!session.trace.empty() && session.trace.back().frame >= f) return;
+  Session::TraceRow r;
+  r.frame = f;
+  for (int k = 0; k < 2; ++k) {
+    const int side = k == 0 ? you_side : 1 - you_side;
+    r.side[k] = actionset::readSide(engine, side);
+    const InputHistory h = actionset::readHistory(engine, side);
+    r.history[k] = fnv1a(h.data(), h.size());
+  }
+  r.camera = actionset::readCamera();
+  r.shift = actionset::positionShift();
+  session.trace.push_back(std::move(r));
+}
+
+void writeDriftDump(int drift_frame) {
+  if (session.dumps >= 3) return;
+  std::error_code ec;
+  const fs::path dir = libraryDir() / "debug";
+  fs::create_directories(dir, ec);
+  const fs::path file = dir / ("drift_" + localTime("%Y%m%d_%H%M%S") + "_" + session.sit.folder.filename().string() + ".csv");
+  std::ofstream f(file, std::ios::trunc);
+  if (!f) return;
+  ++session.dumps;
+  const auto &sit = session.sit;
+  f << "# drift dump (docs/DEBUGGING.md): " << sit.name << " (" << sit.folder.filename().string() << ")"
+    << (sit.variant.empty() ? "" : ", variant " + sit.variant) << ", game build " << GAME_BUILD << "\n"
+    << "# " << narrow(session.drift_text) << "; rep " << session.reps << "; previous rep: "
+    << (session.prev_drift == -2 ? "none" : session.prev_drift < 0 ? "no drift" : std::format("drifted at frame {}", session.prev_drift))
+    << "; takeover frame " << (sit.takeover ? std::to_string(sit.lead_in) : "none") << "; camera shift " << actionset::positionShift()
+    << "; you are P" << (you_side + 1) << "\n"
+    << "# pos_x: relative to the stage middle, as in context.csv (pos_x_raw: as the game holds it)\n";
+  f << "rep,frame,cam_center,cam_left,cam_right";
+  for (const char *k : {"you", "opp"}) {
+    f << ',' << k << "_state," << k << "_action_time," << k << "_pos_x," << k << "_pos_x_raw," << k << "_pos_y," << k << "_vel_x," << k << "_vel_y,"
+      << k << "_pushback," << k << "_facing," << k << "_hp," << k << "_tension," << k << "_burst," << k << "_risc," << k << "_can_act," << k
+      << "_in_hitstun," << k << "_hitstun," << k << "_in_blockstun," << k << "_blockstun," << k << "_hitstop," << k << "_flags0," << k << "_flags1," << k << "_flags2,"
+      << k << "_flags3," << k << "_flags4," << k << "_enable," << k << "_attack," << k << "_input," << k << "_history," << k << "_rec_state,"
+      << k << "_rec_action_time," << k << "_rec_pos_x";
+  }
+  f << '\n';
+  auto rows = [&](const char *label, const std::vector<Session::TraceRow> &trace, int until) {
+    for (const auto &r : trace) {
+      if (until >= 0 && r.frame > until) break;
+      f << label << ',' << r.frame << ',' << r.camera.center << ',' << r.camera.left << ',' << r.camera.right;
+      for (int k = 0; k < 2; ++k) {
+        const SideState &x = r.side[k];
+        f << ',' << x.state << ',' << x.action_time << ',' << (x.pos_x - r.camera.stage_mid * 1000 - r.shift) << ',' << x.pos_x
+          << ',' << x.pos_y << ',' << x.vel_x << ',' << x.vel_y << ',' << x.pushback << ',' << x.facing << ',' << x.hp << ',' << x.tension << ','
+          << x.burst << ',' << x.risc << ',' << (x.can_act ? 1 : 0) << ',' << (x.in_hitstun ? 1 : 0) << ',' << x.hitstun << ','
+          << (x.in_blockstun ? 1 : 0) << ',' << x.blockstun << ',' << x.hitstop;
+        for (unsigned fl : x.flags) f << ',' << hex(fl, 8);
+        f << ',' << hex(x.enable_flag, 8) << ',' << hex(x.attack_flag, 8) << ',' << hex(static_cast<unsigned>(x.input), 4) << ','
+          << hex(r.history[k], 8);
+        if (r.frame >= 0 && r.frame < static_cast<int>(sit.context.size())) {
+          const auto &w = sit.context[r.frame][k];
+          f << ',' << w.state << ',' << w.action_time << ',' << w.pos_x;
+        } else {
+          f << ",,,";
+        }
+      }
+      f << '\n';
+    }
+  };
+  rows("this", session.trace, drift_frame);
+  rows("previous", session.prev_trace, -1);
+  // both characters' memory as rebuilt, this rep and the previous one (tools/debug/memory_diff.py): "SFVSNAP1", a
+  // count, then per block a 16-byte label ("this/you", "previous/opp", ...), its size and its bytes
+  {
+    fs::path bin = file;
+    bin.replace_extension(".bin");
+    std::ofstream b(bin, std::ios::binary | std::ios::trunc);
+    const std::pair<const char *, const std::vector<uint8_t> *> blocks[] = {
+        {"this/you", &session.snap[0]}, {"this/opp", &session.snap[1]}, {"previous/you", &session.prev_snap[0]}, {"previous/opp", &session.prev_snap[1]}};
+    uint32_t count = 0;
+    for (const auto &[label, bytes] : blocks) count += bytes->empty() ? 0 : 1;
+    b.write("SFVSNAP1", 8);
+    b.write(reinterpret_cast<const char *>(&count), 4);
+    for (const auto &[label, bytes] : blocks) {
+      if (bytes->empty()) continue;
+      char name[16] = {};
+      std::memcpy(name, label, std::min(sizeof(name) - 1, std::strlen(label)));
+      const uint32_t size = static_cast<uint32_t>(bytes->size());
+      b.write(name, sizeof(name));
+      b.write(reinterpret_cast<const char *>(&size), 4);
+      b.write(reinterpret_cast<const char *>(bytes->data()), size);
+    }
+  }
+  send<LogLevel::Warning>(STR("[situation] drift details: {}\n"), file.wstring());
 }
 
 // Drift check (13 Dec 2026). After each frame of a rep, compare both characters with the recording (state, frame in
@@ -1239,13 +1483,24 @@ void checkDrift(asw_engine *engine) {
     return;
   }
   const int stage_mid = actionset::readCamera().stage_mid;
+  const int rec_mid = sit.source_stage_mid; // positions in context.csv are relative to the recorded stage's middle
   std::array<Loaded::Pose, 2> live;
+  std::array<int, 2> raw_x{};
   for (int k = 0; k < 2; ++k) {
     const SideState x = actionset::readSide(engine, k == 0 ? you_side : 1 - you_side);
-    live[k] = {x.state, x.action_time, x.pos_x - stage_mid * 1000, x.pos_y};
+    raw_x[k] = x.pos_x;
+    live[k] = {x.state, x.action_time, x.pos_x - stage_mid * 1000 - actionset::positionShift(), x.pos_y};
   }
   const auto &want = sit.context[f];
-  const bool you_ok = live[0] == want[0], opp_ok = live[1] == want[1];
+  // While thrown (CmnActLockWait and the like) the game holds a position that isn't a place on the stage, so moving the
+  // moment onto another stage doesn't move it: compare it as the game had it (found 19 Dec 2026: a throw reported as
+  // drift by exactly the stage shift)
+  auto same = [&](int k) {
+    const auto &a = live[k], &b = want[k];
+    if (a.state != b.state || a.action_time != b.action_time || a.pos_y != b.pos_y) return false;
+    return a.pos_x == b.pos_x || raw_x[k] == b.pos_x + rec_mid * 1000;
+  };
+  const bool you_ok = same(0), opp_ok = same(1);
   if (you_ok && opp_ok) return;
   if (f > sit.lead_in && !you_ok) {
     session.checking = false; // you went off script: differences from here are yours
@@ -1257,13 +1512,15 @@ void checkDrift(asw_engine *engine) {
   session.drift_text = std::format(L"DRIFT frame {}: {} {}@{} x{} (recorded {}@{} x{})", f, k ? L"opponent" : L"you", widen(live[k].state),
                                    live[k].action_time, live[k].pos_x, widen(want[k].state), want[k].action_time, want[k].pos_x);
   send<LogLevel::Warning>(STR("[situation] {}: {}\n"), widen(sit.name), session.drift_text);
+  writeDriftDump(f);
 }
 
 } // namespace
 
 // ---- public ----
 
-void situation::afterFrame(AREDGameState_Battle *) {
+void situation::afterFrame(AREDGameState_Battle *GameState) {
+  if (GameState) battle_state = GameState;
   auto *engine = asw_engine::get();
   if (!engine || !engine->players[0].entity || !engine->players[1].entity) return;
   capture(engine);
@@ -1277,8 +1534,22 @@ void situation::afterFrame(AREDGameState_Battle *) {
     }
   }
 
-  if (session.active && getGameMode() == GAME_MODE_TRAINING) checkDrift(engine);
-  if (session.active && session.sit.auto_reset && getGameMode() == GAME_MODE_TRAINING) {
+  if (session.active && !session.stopped && session.settling && getGameMode() == GAME_MODE_TRAINING) {
+    const bool calm = actionset::settled();
+    if (calm || ++session.settle_frames >= SETTLE_MAX) {
+      if (!calm) {
+        send<LogLevel::Warning>(STR("[situation] {}: started without waiting any longer ({} frames): {}\n"), widen(session.sit.name),
+                                SETTLE_MAX, actionset::unsettledReason());
+      }
+      reset_due = true; // beforeTick starts the rep
+    }
+    return;
+  }
+  if (session.active && !session.stopped && getGameMode() == GAME_MODE_TRAINING) {
+    traceFrame(engine);
+    checkDrift(engine);
+  }
+  if (session.active && !session.stopped && session.sit.auto_reset && getGameMode() == GAME_MODE_TRAINING) {
     const int frames = actionset::framesSinceRebuild();
     if (frames < 0) {
       session.active = false; // something else rebuilt or the battle restarted
@@ -1293,6 +1564,10 @@ void situation::beforeTick() {
   if (!reset_due) return;
   reset_due = false;
   if (!session.active) return;
+  if (session.settling) { // settled (or waited long enough): the rep that was due starts now
+    if (const std::wstring error = startRep(false); !error.empty()) notice(error);
+    return;
+  }
   logRep("auto");
   const std::wstring last = repSummary();
   const std::wstring error = startRep();
@@ -1406,27 +1681,62 @@ std::wstring finishTag() {
   }
   while (inLock(handover) && handover < end && inLock(handover + 1)) ++handover;
 
-  // no half actions and no buffered presses: move the start back to the latest frame where both characters are in
-  // neutral or a reaction, with no button pressed just before
-  size_t start = tagged;
+  // no half actions and no buffered presses: the start is the nearest frame where both characters are in neutral or a
+  // reaction, with no button pressed just before. Searched back from the tag first (up to MAX_MOVE_BACK, as far as
+  // memory holds the frames), then forward up to START_FORWARD (20 Dec 2026: tags failed when a replay had just been
+  // rewound, so few frames were in memory before the tag, or when nobody was neutral in the frames before it).
+  // Why frames fail is counted for the log and the message.
+  int airborne = 0, busy = 0, pressed = 0;
   std::array<uint16_t, 2> repress{};
-  while (true) {
-    const Frame &f = buffer[start];
-    if (actionset::rebuildable(f.side[0]) && actionset::rebuildable(f.side[1])) {
-      const std::array<uint16_t, 2> presses = {recentPresses(start, 0), recentPresses(start, 1)};
-      if (!presses[0] && !presses[1]) break;
-      if (inLock(start)) {
-        repress = presses;
-        break;
-      }
+  auto startable = [&](size_t k) {
+    const Frame &f = buffer[k];
+    bool ok = true;
+    for (int s = 0; s < 2; ++s) {
+      if (f.side[s].pos_y > 0) ++airborne, ok = false;
+      else if (!actionset::rebuildable(f.side[s])) ++busy, ok = false;
     }
-    if (start == 0 || tagged - start >= static_cast<size_t>(actionset::MAX_MOVE_BACK) ||
-        buffer[start - 1].frame != f.frame - 1 || buffer[start - 1].round != f.round) {
-      return std::format(L"Not saved: no frame in the {} before the tag where both characters are grounded, in neutral or a "
-                         L"reaction, and not holding a fresh button press",
-                         tagged - start);
+    if (!ok) return false;
+    const std::array<uint16_t, 2> presses = {recentPresses(k, 0), recentPresses(k, 1)};
+    if (!presses[0] && !presses[1]) return true;
+    if (inLock(k)) { // held through the round-start lock: pressed again on the first frame (below)
+      repress = presses;
+      return true;
     }
-    --start;
+    ++pressed;
+    return false;
+  };
+  size_t start = tagged, searched_back = 0;
+  bool found = false;
+  for (size_t k = tagged;; --k) {
+    if (startable(k)) {
+      start = k;
+      found = true;
+      break;
+    }
+    if (k == 0 || tagged - k >= static_cast<size_t>(actionset::MAX_MOVE_BACK) || buffer[k - 1].frame != buffer[k].frame - 1 ||
+        buffer[k - 1].round != buffer[k].round)
+      break;
+    ++searched_back;
+  }
+  for (size_t k = tagged + 1; !found && k <= end && k - tagged <= static_cast<size_t>(START_FORWARD) &&
+                              end - k >= static_cast<size_t>(MIN_LENGTH);
+       ++k) {
+    if (startable(k)) {
+      start = k;
+      found = true;
+    }
+  }
+  if (!found) {
+    const std::wstring why = std::format(L"Not saved: no frame from {} before the tag to {} after where both characters are "
+                                         L"grounded, in neutral or a reaction, and not holding a fresh button press "
+                                         L"(frames failing: airborne {}, mid-action {}, fresh press {})",
+                                         searched_back, START_FORWARD, airborne, busy, pressed);
+    send<LogLevel::Verbose>(STR("[situation] {}\n"), why);
+    return why;
+  }
+  if (start > tagged) {
+    send<LogLevel::Verbose>(STR("[situation] no start before the tag: starts {} frames after it\n"), start - tagged);
+    if (handover < start) handover = start;
   }
 
   const Frame &s0 = buffer[start];
@@ -1499,6 +1809,8 @@ std::wstring finishTag() {
       << "  \"start\": {\n"
       << "    \"method\": \"semantic\",\n"
       << "    \"frames_before_tag\": " << lead_in << ",\n"
+      // nobody takes over until you choose where in the app, unless you pressed I while tagging
+      << "    \"takeover\": " << (tag.takeover >= 0 ? "true" : "false") << ",\n"
       << "    \"stage_relative\": true,\n"
       << "    \"camera\": { \"center\": " << (cam.center - stage_mid) << ", \"left\": " << (cam.left - stage_mid)
       << ", \"right\": " << (cam.right - stage_mid) << " },\n"
@@ -1559,7 +1871,9 @@ std::wstring finishTag() {
   }
 
   send<LogLevel::Verbose>(STR("[situation] saved {} ({} frames before the tag, {} after)\n"), folder.wstring(), lead_in, length);
-  return std::format(L"Saved {} ({} frames, start moved back {}{})", widen(name), length, lead_in,
+  const std::wstring moved = start > tagged ? std::format(L"start moved forward {}", start - tagged)
+                                            : std::format(L"start moved back {}", tagged - start);
+  return std::format(L"Saved {} ({} frames, {}{})", widen(name), length, moved,
                      tag_moved ? std::format(L", tag moved {} frames to the end of the round-start lock", tag_moved) : std::wstring());
 }
 
@@ -1568,7 +1882,7 @@ std::wstring finishTag() {
 namespace {
 
 // load a situation as the character on your side (you_side) against the other loaded character
-std::wstring loadFolder(const fs::path &folder) {
+std::wstring loadFolder(const fs::path &folder, const std::string &variant = "") {
   if (session.active) logRep("switched");
   auto *engine = asw_engine::get();
   if (!engine || !engine->players[0].entity || !engine->players[1].entity) return L"No battle";
@@ -1581,12 +1895,14 @@ std::wstring loadFolder(const fs::path &folder) {
     return L"This situation is " + folderLabel(h.chara[0], h.chara[1]) + L", loaded is " + folderLabel(you, opp);
   }
   Loaded loaded;
-  if (!loadFile(folder, loaded, error, slot)) {
+  if (!loadFile(folder, loaded, error, slot, variant)) {
     session.active = false;
     return L"Could not load " + folder.filename().wstring() + L": " + widen(error);
   }
   rememberPractiseAs(you);
   session.sit = std::move(loaded);
+  session.loaded_at = unixNow();
+  session.stopped = false;
   session.reps = 0;
   session.last_grade.clear();
   session.active = true;
@@ -1642,10 +1958,34 @@ std::wstring situation::toggleLibrary() {
       e.name = folder.filename().string();
       e.error = error;
     }
-    library.all.push_back(std::move(e));
+    // then each variant, right under it
+    jsonlite::Value root;
+    std::string perr;
+    const bool parsed = e.error.empty() && jsonlite::Parser(readText(folder / "situation.json")).parse(root, perr);
+    const auto variants = parsed ? variantList(root) : std::vector<std::pair<std::string, std::string>>{};
+    e.variants = static_cast<int>(variants.size());
+    library.all.push_back(e);
+    for (const auto &[id, vname] : variants) {
+      Entry ve;
+      ve.folder = folder;
+      ve.variant = id;
+      ve.created = e.created;
+      std::string verr;
+      Loaded vl;
+      if (loadFile(folder, vl, verr, slot, id)) {
+        ve.name = vname;
+        ve.lead_in = vl.lead_in;
+        ve.length = vl.length;
+      } else {
+        ve.name = vname;
+        ve.error = verr;
+      }
+      library.all.push_back(std::move(ve));
+    }
   }
   if (converted) notice(std::format(L"Converted {} situation{} to the new format", converted, converted == 1 ? L"" : L"s"));
-  std::sort(library.all.begin(), library.all.end(), [](const Entry &a, const Entry &b) { return a.folder.filename() > b.folder.filename(); });
+  // newest first; a situation's variants stay under it in their order
+  std::stable_sort(library.all.begin(), library.all.end(), [](const Entry &a, const Entry &b) { return a.folder.filename() > b.folder.filename(); });
   Library::View all{"All", {}};
   for (size_t i = 0; i < library.all.size(); ++i) all.items.push_back(i);
   library.views.push_back(std::move(all));
@@ -1662,6 +2002,79 @@ std::wstring situation::toggleLibrary() {
 
 bool situation::libraryOpen() { return library.open; }
 
+std::filesystem::path situation::libraryPath() { return libraryDir(); }
+std::string situation::characterFolder(int chara_id) { return charaFolder(chara_id); }
+void situation::notifyText(const std::wstring &text) { notice(text); }
+
+// The companion app's Play button writes StriveFrameViewer_library/play.json: {"path": "P1/P2/<folder>", "variant": "",
+// "time": <unix seconds>}. Checked twice a second in training; a request older than 15 s is ignored (it was sent
+// before the game got here). The answer goes to play_result.json: {"time": <the request's>, "message": "..."}.
+static bool reloadFiles(std::wstring &error);
+
+void situation::pollPlayRequest() {
+  static int tick = 0;
+  static fs::file_time_type seen{};
+  if (++tick % 30) return;
+  // edits saved in the app (or a text editor) to the loaded situation: load them and start the rep again
+  bool reloaded = false;
+  if (session.active) {
+    std::error_code mec;
+    auto newest = fs::last_write_time(session.sit.folder / "situation.json", mec);
+    for (const auto &file : session.sit.files) {
+      std::error_code ec2;
+      const auto t = fs::last_write_time(session.sit.folder / file, ec2);
+      if (!ec2) newest = std::max(newest, t);
+    }
+    if (!mec && newest != session.sit.mtime) {
+      reloaded = true;
+      if (session.stopped) {
+        // stopped: load the edits but don't rebuild. A rebuild here would leave both characters mid-move with no
+        // script playing (a crash on 19 Dec 2026 followed one; docs/DEBUGGING.md). F9 plays the edited version.
+        std::wstring note;
+        notice(reloadFiles(note) ? L"Edits loaded: F9 plays them" : L"Edit not loaded: " + note);
+      } else {
+        notice(reset());
+      }
+    }
+  }
+  // tell the app the game is here and what it has loaded (it says what's wrong when this is missing or old)
+  const int64_t unix_now = unixNow();
+  if (tick % 120 == 0 || reloaded) {
+    std::error_code dir_ec;
+    fs::create_directories(libraryDir(), dir_ec);
+    std::ofstream hb(libraryDir() / "game_status.json", std::ios::trunc);
+    hb << "{\"time\": " << unix_now << ", \"mode\": \"training\", \"mod_version\": " << jsonlite::quote(SITUATION_LIBRARY_VERSION);
+    if (session.active) {
+      const fs::path rel = session.sit.folder.lexically_relative(libraryDir() / "situations");
+      hb << ", \"loaded\": {\"path\": " << jsonlite::quote(rel.generic_string()) << ", \"variant\": " << jsonlite::quote(session.sit.variant)
+         << ", \"loaded_at\": " << session.loaded_at << ", \"as\": \"" << slotKey(session.sit.you_slot) << "\"}";
+    }
+    hb << "}\n";
+  }
+  const fs::path file = libraryDir() / "play.json";
+  std::error_code ec;
+  const auto mtime = fs::last_write_time(file, ec);
+  if (ec || mtime == seen) return;
+  seen = mtime;
+  jsonlite::Value v;
+  std::string error;
+  if (!jsonlite::Parser(readText(file)).parse(v, error)) return;
+  const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+  const int64_t sent = v["time"].asInt(0);
+  if (now - sent > 15 || now - sent < -15) return;
+  (void)unix_now;
+  const std::string rel = v["path"].asString();
+  std::wstring message;
+  if (rel.empty() || rel.find("..") != std::string::npos) message = L"Bad situation path";
+  else {
+    library.open = false;
+    message = loadFolder(libraryDir() / "situations" / fs::path(rel), v["variant"].asString());
+  }
+  notice(message);
+  std::ofstream out(libraryDir() / "play_result.json", std::ios::trunc);
+  out << "{\"time\": " << sent << ", \"message\": " << jsonlite::quote(narrow(message)) << "}\n";
+}
+
 std::wstring situation::toggleReveal() {
   reveal = !reveal;
   return reveal ? L"Reveal on: after each rep, shows which mixup option came up" : L"Reveal off";
@@ -1669,8 +2082,14 @@ std::wstring situation::toggleReveal() {
 
 std::wstring situation::libraryKeys(bool up, bool down, bool left, bool right, bool select) {
   if (!library.open) return L"";
+  if (library.picking && left) { // back to the list
+    const int back = library.picking_from;
+    showView(library.view);
+    library.cursor = std::clamp(back, 0, std::max(0, static_cast<int>(library.entries.size()) - 1));
+    return L"";
+  }
   const int views = static_cast<int>(library.views.size());
-  if ((left || right) && views > 1) showView((library.view + (right ? 1 : views - 1)) % views);
+  if (!library.picking && (left || right) && views > 1) showView((library.view + (right ? 1 : views - 1)) % views);
   const int n = static_cast<int>(library.entries.size());
   if (n == 0) return L"";
   if (up) library.cursor = (library.cursor + n - 1) % n;
@@ -1678,11 +2097,29 @@ std::wstring situation::libraryKeys(bool up, bool down, bool left, bool right, b
   if (!select) return L"";
   const Entry e = library.entries[library.cursor];
   if (!e.error.empty()) return L"Can't load " + widen(e.name) + L": " + widen(e.error);
+  // a situation with variants: pick the original or one of them
+  if (!library.picking && e.variant.empty() && e.variants > 0) {
+    library.picking_from = library.cursor;
+    library.picking_name = e.name;
+    std::vector<Entry> versions;
+    for (const auto &x : library.all) {
+      if (x.folder == e.folder) versions.push_back(x);
+    }
+    library.entries = std::move(versions);
+    library.entries[0].name = "Original";
+    library.picking = true;
+    library.cursor = 0;
+    for (size_t i = 0; i < library.entries.size(); ++i) {
+      if (session.active && library.entries[i].folder == session.sit.folder && library.entries[i].variant == session.sit.variant)
+        library.cursor = static_cast<int>(i);
+    }
+    return L"";
+  }
   // the characters could have changed under the open list (character select is outside training, but be safe)
   auto *engine = asw_engine::get();
   if (!engine || !engine->players[0].entity || !engine->players[1].entity) return L"No battle";
   library.open = false;
-  return loadFolder(e.folder);
+  return loadFolder(e.folder, e.variant);
 }
 
 situation::LibraryView situation::libraryView() {
@@ -1691,7 +2128,8 @@ situation::LibraryView situation::libraryView() {
   const int n = static_cast<int>(library.entries.size());
   view.title = std::format(L"Library: {}   (you play {} on P{}, Y switches)", folderLabel(library.you, library.opp),
                            widen(charaFolder(library.you)), you_side + 1);
-  if (library.views.size() > 1) {
+  if (library.picking) view.title = L"Library: " + widen(library.picking_name) + L": the original or a variant";
+  else if (library.views.size() > 1) {
     view.title += std::format(L"   < {} >   ({} of {})", widen(library.views[library.view].name), library.view + 1, library.views.size());
   }
   if (n == 0) {
@@ -1704,25 +2142,28 @@ situation::LibraryView situation::libraryView() {
   for (int i = first; i < std::min(n, first + LIBRARY_ROWS); ++i) {
     const Entry &e = library.entries[i];
     LibraryRow row;
-    row.loaded = session.active && e.folder == session.sit.folder;
+    row.loaded = session.active && e.folder == session.sit.folder &&
+                 (e.variant == session.sit.variant || (!library.picking && e.variants > 0));
     row.broken = !e.error.empty();
     std::string when = e.created.size() >= 16 ? e.created.substr(0, 10) + " " + e.created.substr(11, 5) : e.created;
+    const std::string more = !library.picking && e.variants > 0 ? std::format("   +{} variant{}", e.variants, e.variants == 1 ? "" : "s") : "";
     row.text = row.broken ? widen(std::format("{}   (can't load: {})", e.name, e.error))
-                          : widen(std::format("{}{}   {} watch + {} play   {}", row.loaded ? "> " : "", e.name, seconds(e.lead_in),
-                                              seconds(e.length), when));
+             : library.picking ? widen(std::format("{}{}   {} long", row.loaded ? "> " : "", e.name, seconds(e.lead_in + e.length)))
+                               : widen(std::format("{}{}{}   {}", row.loaded ? "> " : "", e.name, more, when));
     view.rows.push_back(std::move(row));
   }
   view.cursor = library.cursor - first;
-  view.footer = std::format(L"{} / {}   [Up/Down choose   {}Enter load   L close]", library.cursor + 1, n,
-                            library.views.size() > 1 ? L"Left/Right deck   " : L"");
+  if (library.picking) view.footer = std::format(L"{} / {}   [Up/Down choose   Enter load   Left back   L close]", library.cursor + 1, n);
+  else
+    view.footer = std::format(L"{} / {}   [Up/Down choose   {}Enter load or pick a variant   L close]", library.cursor + 1, n,
+                              library.views.size() > 1 ? L"Left/Right deck   " : L"");
   return view;
 }
 
-std::wstring situation::reset() {
-  if (!session.active) return L"No situation loaded (L opens the library)";
-  logRep("reset");
-  // edited in a text editor since it was loaded: read it again (Phase 5 editing is done in the file)
-  std::wstring reloaded;
+// The loaded situation's files again, if any changed since it was loaded. True when the new version was loaded; false
+// with error set when it couldn't be (the previous version stays), false with error empty when nothing changed.
+static bool reloadFiles(std::wstring &error) {
+  error.clear();
   std::error_code ec;
   auto newest = fs::last_write_time(session.sit.folder / "situation.json", ec);
   for (const auto &file : session.sit.files) {
@@ -1730,30 +2171,56 @@ std::wstring situation::reset() {
     const auto t = fs::last_write_time(session.sit.folder / file, ec2);
     if (!ec2) newest = std::max(newest, t);
   }
-  if (newest != session.sit.mtime && !ec) {
-    Loaded fresh;
-    std::string error;
-    if (!loadFile(session.sit.folder, fresh, error, session.sit.you_slot)) {
-      reloaded = L"  (edit not loaded, playing the previous version: " + widen(error) + L")";
-    } else {
-      const int reps = session.reps;
-      session.sit = std::move(fresh);
-      session.reps = reps;
-      reloaded = L"  (reloaded edits)";
-    }
+  if (ec || newest == session.sit.mtime) return false;
+  Loaded fresh;
+  std::string why;
+  if (!loadFile(session.sit.folder, fresh, why, session.sit.you_slot, session.sit.variant)) {
+    session.sit.mtime = newest; // don't try the same broken edit twice a second
+    error = widen(why);
+    return false;
   }
+  const int reps = session.reps;
+  session.sit = std::move(fresh);
+  session.reps = reps;
+  session.loaded_at = unixNow();
+  return true;
+}
+
+std::wstring situation::reset() {
+  if (!session.active) return L"No situation loaded (L opens the library)";
+  if (session.stopped) session.stopped = false; // F9 after H: play it again
+  else logRep("reset");
+  // edited in the app or a text editor since it was loaded: read it again
+  std::wstring reloaded;
+  if (reloadFiles(reloaded)) reloaded = L"  (reloaded edits)";
+  else if (!reloaded.empty()) reloaded = L"  (edit not loaded, playing the previous version: " + reloaded + L")";
   const std::wstring last = repSummary();
   const std::wstring error = startRep();
   if (!error.empty()) return error;
-  return std::format(L"Rep {}{}{}", session.reps, reloaded, last.empty() ? L"" : L"   " + last);
+  return std::format(L"Rep {}{}{}", session.reps + (session.settling ? 1 : 0), reloaded, last.empty() ? L"" : L"   " + last);
+}
+
+std::wstring situation::stopOrClose() {
+  if (!session.active) return L"";
+  if (session.stopped) return close();
+  event_log::discardRep();
+  session.stopped = true;
+  session.settling = false;
+  reset_due = false;
+  actionset::stopPlayback();
+  restoreCounters();
+  return L"Stopped: F9 plays it again, H closes it";
 }
 
 std::wstring situation::close() {
   if (!session.active) return L"";
-  logRep("closed");
+  if (!session.stopped) logRep("closed");
+  session.stopped = false;
   session.active = false;
+  session.settling = false;
   reset_due = false;
   actionset::stopPlayback();
+  restoreCounters();
   return L"Situation closed";
 }
 
@@ -1766,6 +2233,9 @@ void situation::stop() {
   tag.active = false;
   reset_due = false;
   session.active = false;
+  session.settling = false;
+  session.counters.reset(); // leaving the battle: its settings object may be gone, so nothing is written back
+  battle_state = nullptr;
   buffer.clear();
 }
 
@@ -1780,15 +2250,21 @@ std::wstring situation::statusLine() {
     const std::wstring takeover = tag.takeover < 0 ? L"takeover at start" : std::format(L"takeover at +{}", tag.takeover - tag.frame);
     return std::format(L"TAG  {} / {}   {}   [I takeover here  T end]", buffer.back().frame - tag.frame, MAX_TAG_FRAMES, takeover);
   }
+  if (session.active && session.stopped && getGameMode() == GAME_MODE_TRAINING) {
+    return std::format(L"STOPPED   {}   [F9 play  L library  H close]", widen(session.sit.name));
+  }
   if (session.active && getGameMode() == GAME_MODE_TRAINING) {
     const int f = actionset::framesSinceRebuild();
     const auto &sit = session.sit;
     std::wstring phase;
-    if (f < 0) phase = L"";
+    if (session.settling) phase = L"WAIT";
+    else if (f < 0) phase = L"";
+    else if (!sit.takeover) phase = std::format(L"PLAYING {} / {}", f, sit.lead_in + sit.length);
     else if (f < sit.lead_in) phase = std::format(L"WATCH {}", sit.lead_in - f);
     else phase = std::format(L"GO {} / {}", f - sit.lead_in, sit.length);
-    std::wstring line = std::format(L"{}   rep {}   {}   [F9 reset  L library  H close]", phase, session.reps, widen(sit.name));
+    std::wstring line = std::format(L"{}   rep {}   {}   [F9 reset  L library  H stop]", phase, session.reps, widen(sit.name));
     if (session.drift_frame >= 0) line = session.drift_text + L"   " + line;
+    if (session.dummy_guard) line = L"DUMMY GUARD ON: set Guard to None in training settings   " + line;
     return line;
   }
   return L"";

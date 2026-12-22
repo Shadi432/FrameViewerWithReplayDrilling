@@ -195,10 +195,10 @@ fieldset.field legend { padding: 0 4px; }
 .chips { display: inline-flex; gap: 4px; flex-wrap: wrap; }
 .chip { display: inline-flex; gap: 2px; align-items: center; background: var(--raised); border: 1px solid var(--line); border-radius: 3px; padding: 0 2px 0 6px; color: var(--text); font-size: 14px; }
 .chip button { background: none; border: 0; color: var(--muted); cursor: pointer; font-size: 14px; padding: 0 3px; }
-.unnamed { margin-top: 12px; color: var(--muted); font-size: 14px; }
-.unnamed summary { cursor: pointer; }
-.unnamed-row { display: flex; gap: 10px; align-items: center; margin: 4px 0; }
-.unnamed-row code { color: var(--text); min-width: 200px; }
+.move-search { min-width: 280px; }
+.more-toggle { background: none; border: none; color: var(--muted); cursor: pointer; font: inherit; font-size: 14px; padding: 4px 0; align-self: flex-end; }
+.more-toggle:hover { color: var(--text); }
+.cond-warn { flex-basis: 100%; margin: 0; color: var(--warn, #e0a040); font-size: 13px; }
 .reps tr.clickable { cursor: pointer; }
 .reps tr.clickable:hover td { background: var(--panel); }
 .reps td.result.pass, .rep-conds li.pass b { color: var(--pass); font-weight: 600; }
@@ -245,3 +245,63 @@ table.events td, table.events th { padding: 1px 14px 1px 0; }
   .top { flex-wrap: wrap; }
 }
 @media (prefers-reduced-motion: reduce) { .toast { transition: none; } }
+
+/* variants */
+.variant-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 4px 0 6px; }
+.variant-bar button.tab { background: var(--raised); color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 5px 12px; cursor: pointer; font: inherit; }
+.variant-bar button.tab[aria-selected="true"] { color: var(--text); border-color: var(--k); background: var(--panel); }
+.variant-bar .spacer { flex: 1; }
+.timing-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; color: var(--muted); font-size: 14px; margin: 4px 0 10px; }
+.timing-row input { color: var(--text); }
+.check { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); font-size: 14px; }
+
+/* sidebar: who you play, then the opponent */
+.you-row { display: flex; gap: 10px; align-items: center; padding: 10px 14px 4px; color: var(--muted); font-size: 14px; }
+.you-row select { flex: 1; color: var(--text); }
+.back-row { display: block; width: 100%; text-align: left; background: none; border: none; border-bottom: 1px solid var(--line); color: var(--text); font: 600 15px var(--display); padding: 10px 14px; cursor: pointer; }
+.back-row:hover { background: var(--raised); }
+.row.opp.none .row-name { color: var(--muted); }
+.timing-row input.num { width: 80px; }
+
+/* new situation */
+.stage-strip { width: 100%; max-width: 900px; height: auto; border: 1px solid var(--line); border-radius: 4px; cursor: ew-resize; margin: 10px 0 6px; }
+.fields-row { display: flex; flex-wrap: wrap; gap: 16px; margin: 8px 0; }
+.fields-row .field { min-width: 140px; }
+.presets { display: flex; gap: 6px; flex-wrap: wrap; }
+.stage-strip { touch-action: none; }
+.start-picker { border: 1px solid var(--line); border-radius: 6px; padding: 4px 12px 12px; margin: 0 0 12px; max-width: 926px; }
+.start-picker .facts { margin: 8px 0; }
+
+/* mixup tracks */
+.track-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 0 0 8px; }
+.track-label { color: var(--muted); font-size: 14px; margin-right: 4px; }
+.track-bar button.tab { background: var(--raised); color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 3px 10px; cursor: pointer; font: inherit; font-size: 14px; }
+.track-bar button.tab[aria-selected="true"] { color: var(--text); border-color: var(--s); }
+.track-bar input.num { width: 70px; }
+
+/* a condition's first line reads as a sentence */
+.cond-fields[hidden] { display: none; }
+.cond-sentence { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; flex-basis: 100%; }
+.cond-sentence select, .cond-sentence input { color: var(--text); font-size: 14px; }
+.cond-sentence .word { color: var(--muted); }
+.not-word { background: none; border: none; padding: 2px 2px; font: inherit; font-size: 14px; cursor: pointer;
+  color: var(--muted); opacity: 0.45; text-decoration: underline dotted; text-underline-offset: 3px; }
+.not-word:hover, .not-word:focus-visible { opacity: 0.85; }
+.not-word[aria-pressed="true"] { color: var(--error, #e5484d); opacity: 1; font-weight: 600; text-decoration: underline solid; text-decoration-thickness: 2px; }
+
+/* inserting moves */
+.insert-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 8px; }
+.insert-row select { color: var(--text); }
+.combo-line { flex: 1; min-width: 380px; font-family: var(--mono, ui-monospace, monospace); font-size: 15px; }
+.combo-info { flex-basis: 100%; color: var(--muted); font-size: 13px; min-height: 1.2em; }
+.combo-info.bad { color: var(--error); }
+.insert-move { min-width: 260px; }
+.combo-info.warn { color: var(--warn); margin: 0; }
+.combo-problems { flex-basis: 100%; color: var(--warn); font-size: 13px; border-left: 3px solid var(--warn); padding: 2px 0 2px 8px; }
+.combo-problems[hidden] { display: none; }
+
+.timeline-wrap { position: relative; }
+.move-box { position: absolute; top: 2px; width: 90px; z-index: 2; font-family: var(--mono, ui-monospace, monospace); }
+.sel-info { color: var(--text); font-size: 13px; font-variant-numeric: tabular-nums; }
+.save-state { color: var(--muted); font-size: 13px; }
+.save-state.bad { color: var(--error); }

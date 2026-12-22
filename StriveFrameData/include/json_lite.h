@@ -25,6 +25,7 @@ struct Value {
   bool isArray() const { return type == Type::Array; }
   bool isString() const { return type == Type::String; }
   bool isNumber() const { return type == Type::Number; }
+  bool isBool() const { return type == Type::Bool; }
 
   // object member or a shared null
   const Value &operator[](const std::string &key) const {

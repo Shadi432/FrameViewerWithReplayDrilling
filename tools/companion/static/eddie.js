@@ -176,9 +176,8 @@
   const hasMixOrLoop = (text) => text.replace(/\r/g, '').split('\n').some((l) => /^\s*(startmix|loop)\b/.test(l));
 
   // per-frame RECFLG -> Eddienput text that plays back to exactly the same frames (eddie::write)
-  function write(frames, comments) {
-    let out = 'configs\\ggst.json\n';
-    for (const c of comments) out += '# ' + c + '\n';
+  // per-frame RECFLG -> Eddienput tokens that play back to exactly the same frames, and counts of what couldn't be written
+  function body(frames) {
     const tokens = [];
     let heldPad = 0, heldButtons = 0, oddDirs = 0, oddBits = 0;
     const run = (k, same) => { let n = 0; while (k + n < frames.length && same(frames[k + n])) ++n; return n; };
@@ -213,13 +212,103 @@
       let n = 0; while (i + n < tokens.length && tokens[i + n] === 'W') ++n;
       packed.push('W' + n); i += n;
     }
+    let text = '';
+    for (let i = 0; i < packed.length; ++i) text += packed[i] + (i + 1 === packed.length || (i + 1) % 16 === 0 ? '\n' : ' ');
+    return { text, oddDirs, oddBits };
+  }
+
+  function header(comments, oddDirs = 0, oddBits = 0) {
+    let out = 'configs\\ggst.json\n';
+    for (const c of comments) out += '# ' + c + '\n';
     if (oddDirs) out += `# ${oddDirs} frame(s) held up+down or back+forward at once; written as neutral\n`;
     if (oddBits) out += `# ${oddBits} frame(s) had input bits with no symbol (e.g. taunt); left out\n`;
-    for (let i = 0; i < packed.length; ++i) out += packed[i] + (i + 1 === packed.length || (i + 1) % 16 === 0 ? '\n' : ' ');
     return out;
   }
 
-  // the comment lines at the top of a file (after the config line), to keep them when the timeline rewrites it
+  function write(frames, comments) {
+    const b = body(frames);
+    return header(comments, b.oddDirs, b.oddBits) + b.text;
+  }
+
+  // ---- mixup tracks: a script as one or more tracks of frames (each a mixup option played from the start), and back
+
+  // play one path through the script: choices[i] = the option taken in part i (default the first)
+  function playPath(script, choices) {
+    const step = makeState();
+    const out = [];
+    script.parts.forEach((part, i) => {
+      const opt = part[Math.min(choices[i] || 0, part.length - 1)];
+      for (const frame of opt.frames) out.push(step(frame));
+    });
+    return out;
+  }
+
+  // the script's tracks: [{weight, frames}] with every frame from the start, the first track being the first option.
+  // tracks.split is the frame the options start on (0 when the whole script is the mixup, or there's no mixup).
+  // null when there's more than one mixup (only the text can show that).
+  function tracksOf(script) {
+    const mixes = [];
+    script.parts.forEach((p, i) => { if (p.length > 1) mixes.push(i); });
+    if (mixes.length > 1) return null;
+    if (!mixes.length) { const f = playFirst(script); f.pop(); const t = [{ weight: 1, frames: f }]; t.split = 0; return t; }
+    const out = script.parts[mixes[0]].map((o, k) => {
+      const choices = [];
+      choices[mixes[0]] = k;
+      const f = playPath(script, choices);
+      f.pop(); // the release frame Eddienput adds at the end
+      return { weight: o.weight, frames: f };
+    });
+    // the frames before the mixup (each part before it ends with its release frame)
+    out.split = playFirst({ parts: script.parts.slice(0, mixes[0]) }).length;
+    return out;
+  }
+
+  const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+  // tracks -> a script: the frames before `split` once, then startmix with one option per track (weight 0 = never
+  // picked, as in Eddienput). Eddienput adds a release frame between parts, so the shared part ends one frame before
+  // the split, where that release frame matches the tracks; if it doesn't there, the split moves earlier until it does.
+  // Every option is played back to check. Returns {text, split}; without a spot that works, the options start at 0.
+  function compose(tracks, comments, split) {
+    if (tracks.length === 1) return { text: write(tracks[0].frames, comments), split: 0 };
+    const main = tracks[0].frames;
+    let diverge = main.length;
+    for (const t of tracks.slice(1)) {
+      let i = 0;
+      while (i < main.length && i < t.frames.length && main[i] === t.frames[i]) ++i;
+      diverge = Math.min(diverge, i);
+    }
+    let odd = { dirs: 0, bits: 0 };
+    const attempt = (d) => { // shared frames 0..d-1, release frame at d, options from d + 1
+      odd = { dirs: 0, bits: 0 };
+      const add = (b) => { odd.dirs += b.oddDirs; odd.bits += b.oddBits; return b.text; };
+      let text = d > 0 ? add(body(main.slice(0, d))) : '';
+      text += 'startmix\n';
+      for (const t of tracks) text += `option ${t.weight}\n` + add(body(t.frames.slice(d > 0 ? d + 1 : 0)));
+      text += 'endmix\n';
+      return header(comments, odd.dirs, odd.bits) + text;
+    };
+    const check = (text) => {
+      try {
+        const back = tracksOf(parse(text));
+        return !!back && back.length === tracks.length && back.every((x, k) => same(x.frames, tracks[k].frames));
+      } catch (e) {
+        return false;
+      }
+    };
+    // the options can't start after the tracks differ
+    const want = Math.min(split == null ? diverge : split, diverge, main.length);
+    for (let d = want - 1; d >= 2; --d) {
+      const a = main[d - 2], b = main[d - 1];
+      const held = (padOf(a) === padOf(b) ? (b & 0xf) : 0) | (a & b & 0xff0); // what the release frame keeps
+      if (main[d] !== held) continue;
+      const text = attempt(d);
+      if (check(text)) return { text, split: d + 1 };
+    }
+    return { text: attempt(0), split: 0 };
+  }
+
+
   function headerComments(text) {
     const lines = text.replace(/\r/g, '').split('\n');
     const out = [];
@@ -246,6 +335,6 @@
     return out;
   }
 
-  const api = { parse, playFirst, write, padOf, dirBits, headerComments, hasMixOrLoop, parseRle, BUTTONS, EddieError, UP, DOWN, BACK, FWD };
+  const api = { parse, playFirst, playPath, tracksOf, compose, write, padOf, dirBits, headerComments, hasMixOrLoop, parseRle, BUTTONS, EddieError, UP, DOWN, BACK, FWD };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.eddie = api;
 })(typeof window !== 'undefined' ? window : globalThis);

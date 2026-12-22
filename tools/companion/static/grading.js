@@ -1,5 +1,5 @@
 // Drill grading editor (StriveFrameData/include/grading.h describes the conditions). The app edits and checks them;
-// the mod grades each rep and writes the result to reps.jsonl. Situations are neutral: conditions are kept per
+// the mod grades each rep and says PASS / FAIL in game (reps aren't saved). Situations are neutral: conditions are kept per
 // character you practise as (situation.json practise -> p1 / p2), and mixup names per script (scripts -> p1 / p2), so
 // the conditions for practising as P1 name the options in P2's script.
 'use strict';
@@ -23,18 +23,24 @@ function mixupsOf(d, key) {
   }
 }
 
-// notation for an action of one character (p1 / p2): "NmlAtk5CFar" -> "f.S", or the action itself
+// what people read for an action of one character (p1 / p2): "NmlAtk5CFar" -> "f.S", "ELP_Special4" -> "Bomb-Bomb
+// Chocolat 214H", or the action itself
 function notationOf(d, key, action) {
   const t = (d.actions[key] || {})[action];
-  return t && t.notation ? t.notation : action;
+  return t && t.label ? t.label : t && t.notation ? t.notation : action;
 }
 
-// the same words as grading::describe in the mod
-function describeCondition(c) {
-  const who = c.attacker === 'you' ? 'your ' : c.attacker === 'opponent' ? "opponent's " : '';
+// a character's move (by input) from the server's move list: {input, label, type, actions}
+function moveOf(d, key, input) {
+  return (d.moves[key] || []).find((m) => m.input === input) || null;
+}
+
+// the same words as grading::describe in the mod; with the CPU character's name, "Elphelt's attack blocked"
+function describeCondition(c, opponent = '') {
+  const who = c.attacker === 'you' ? 'your ' : c.attacker === 'opponent' ? `${opponent || 'opponent'}'s ` : '';
   const move = c.move && c.move !== 'any' ? c.move : (c.actions && c.actions.length ? c.actions[0] : '');
   let what;
-  if (c.event === 'hit') what = `${who}${move || 'attack'} hits`;
+  if (c.event === 'hit') what = `${who}${move || 'attack'} ${/Throw(?![A-Za-z0-9_])/.test(move) ? 'connects' : 'hits'}`;
   else if (c.event === 'blocked') what = `${who}${move || 'attack'} blocked`;
   else if (c.event === 'whiff') what = `${who}${move || 'attack'} whiffs`;
   else what = `${who}${c.event}${move ? ` ${move}` : ''}`;
@@ -53,15 +59,15 @@ function describeCondition(c) {
 function setupGrading(node, d, path, timeline) {
   const box = $('[data-grading]', node);
   const list = $('[data-conditions]', node), namesBox = $('[data-mixup-names]', node);
-  const save = $('[data-save-grading]', node), stateText = $('[data-grading-state]', node);
+  const stateText = $('[data-grading-state]', node);
   const s = d.summary;
   const practise = d.json.practise || {}, scriptsJson = d.json.scripts || {};
-  const lastRep = d.reps.length ? d.reps[d.reps.length - 1] : null;
   const g = {
-    me: lastRep && lastRep.as ? lastRep.as : 'p1', // the character practised as: the last rep's, else P1
+    me: d.practise_default || 'p1', // the character you practised as most recently (settings.json), else P1
     conds: { p1: JSON.parse(JSON.stringify((practise.p1 || {}).success || [])), p2: JSON.parse(JSON.stringify((practise.p2 || {}).success || [])) },
     mixups: { p1: mixupsOf(d, 'p1'), p2: mixupsOf(d, 'p2') },
     names: {},
+    open: new Set(), // conditions showing the extra fields
   };
   for (const k of ['p1', 'p2']) {
     g.names[k] = g.mixups[k].map((n, m) => Array.from({ length: n }, (_, o) => (((scriptsJson[k] || {}).mixup_names || [])[m] || [])[o] || ''));
@@ -69,7 +75,19 @@ function setupGrading(node, d, path, timeline) {
   // the CPU is the other character: its script's mixups are the ones conditions talk about
   const cpu = () => otherSide(g.me);
   const keyFor = (attacker) => (attacker === 'you' ? g.me : cpu());
-  const dirty = () => { save.disabled = false; stateText.textContent = 'Unsaved changes'; };
+  // conditions and option names save by themselves
+  const gradingSaver = autosaver(async () => {
+    await api('/api/situation/meta', {
+      method: 'POST',
+      body: { path, variant: d.variant, cpu: { p1: { mixup_names: g.names.p1 }, p2: { mixup_names: g.names.p2 } },
+              practise: { p1: { success: g.conds.p1 }, p2: { success: g.conds.p2 } } },
+    });
+    d.json.practise = { p1: { success: JSON.parse(JSON.stringify(g.conds.p1)) }, p2: { success: JSON.parse(JSON.stringify(g.conds.p2)) } };
+    await refreshLibrary();
+    confirmLoaded(path, d.variant, 'Saved', statusLine(stateText));
+    return 'Saved';
+  }, statusLine(stateText));
+  const dirty = () => gradingSaver.schedule();
 
   // practise as P1 / P2
   const practiseRow = $('[data-practise]', node);
@@ -118,31 +136,89 @@ function setupGrading(node, d, path, timeline) {
     return i;
   }
 
-  function moveOptions(c) {
-    const keys = c.attacker ? [keyFor(c.attacker)] : [g.me, cpu()];
-    const out = [];
-    for (const k of keys) {
-      for (const [action, t] of Object.entries(d.actions[k] || {})) {
-        if ((c.actions || []).includes(action)) continue;
-        out.push([action, `${t.notation || `${action} (no notation yet)`}${keys.length > 1 ? ` - ${s[k]}` : ''}`]);
+  // the characters a condition's move can belong to: the attacker's, or both
+  const keysFor = (c) => (c.attacker ? [keyFor(c.attacker)] : [g.me, cpu()]);
+
+  // conditions saved before moves were picked by input: give them inputs from the actions' names
+  function upgrade(c) {
+    if (c.inputs || !c.actions || !c.actions.length) return;
+    const inputs = [];
+    for (const a of c.actions) {
+      for (const k of keysFor(c)) {
+        const t = (d.actions[k] || {})[a];
+        if (t && t.notation && !inputs.includes(t.notation)) inputs.push(t.notation);
       }
     }
-    out.sort((a, b) => a[1].localeCompare(b[1]));
-    return out;
+    if (inputs.length) c.inputs = inputs;
   }
 
+  // the inputs picked -> the action names the mod matches, and the label people read
   function setMove(c) {
-    // the label people read: each action's notation
-    const k = keyFor(c.attacker || 'opponent');
-    if (c.actions && c.actions.length) c.move = c.actions.map((a) => notationOf(d, k, a)).join(' / ');
-    else delete c.move;
+    if (!c.inputs || !c.inputs.length) {
+      delete c.inputs; delete c.actions; delete c.move;
+      return;
+    }
+    const actions = new Set(), labels = [];
+    for (const inp of c.inputs) {
+      let label = inp;
+      for (const k of keysFor(c)) {
+        const m = moveOf(d, k, inp);
+        if (!m) continue;
+        label = m.label;
+        for (const a of m.actions) actions.add(a);
+      }
+      labels.push(label);
+    }
+    c.actions = [...actions];
+    c.move = labels.join(' / ');
+    if (isThrow(c) && !['hit', 'whiff'].includes(c.event)) { c.event = 'hit'; delete c.stance; }
+  }
+
+  // a throw can't be blocked: it connects (a hit) or it whiffs
+  function isThrow(c) {
+    return (c.inputs || []).length > 0 && c.inputs.every((inp) => /Throw(?![A-Za-z0-9_])/.test(((keysFor(c).map((k) => moveOf(d, k, inp)).find(Boolean)) || {}).label || ''));
+  }
+
+  // inputs whose action no recording has shown yet: the mod can't recognise them
+  function unknownMoves(c) {
+    return (c.inputs || []).filter((inp) => !keysFor(c).some((k) => { const m = moveOf(d, k, inp); return m && m.actions.length; }));
+  }
+
+  // a search box over every move of the condition's character(s)
+  function movePicker(c) {
+    const keys = keysFor(c);
+    const id = `moves-${Math.random().toString(36).slice(2)}`;
+    const list = el('datalist', { id });
+    const byLabel = new Map();
+    for (const k of keys) {
+      for (const m of d.moves[k] || []) {
+        if ((c.inputs || []).includes(m.input)) continue;
+        const label = keys.length > 1 ? `${m.label} (${s[k]})` : m.label;
+        byLabel.set(label, m.input);
+        list.append(el('option', { value: label }));
+      }
+    }
+    const input = el('input', { type: 'search', placeholder: (c.inputs || []).length ? 'or another move...' : 'Any move: search to pick one', className: 'move-search' });
+    input.setAttribute('list', id);
+    input.setAttribute('aria-label', 'Search moves');
+    const pick = () => {
+      const v = byLabel.get(input.value);
+      if (!v || (c.inputs || []).includes(v)) return;
+      c.inputs = [...(c.inputs || []), v];
+      setMove(c);
+      dirty();
+      render();
+    };
+    input.addEventListener('change', pick);
+    input.addEventListener('input', () => { if (byLabel.has(input.value)) pick(); });
+    return el('span', { className: 'move-picker' }, input, list);
   }
 
   function conditionRow(c, i) {
     const row = el('div', { className: 'cond' });
     const head = el('div', { className: 'cond-head' },
       el('span', { className: 'cond-n', textContent: String(i + 1) }),
-      el('span', { className: 'cond-desc', textContent: c.label || describeCondition(c) }));
+      el('span', { className: 'cond-desc', textContent: c.label || describeCondition(c, s[cpu()]) }));
     const list = g.conds[g.me];
     const up = el('button', { className: 'button small quiet', textContent: 'Up', disabled: i === 0, onclick: () => { [list[i - 1], list[i]] = [list[i], list[i - 1]]; dirty(); render(); } });
     const down = el('button', { className: 'button small quiet', textContent: 'Down', disabled: i === list.length - 1, onclick: () => { [list[i + 1], list[i]] = [list[i], list[i + 1]]; dirty(); render(); } });
@@ -150,39 +226,44 @@ function setupGrading(node, d, path, timeline) {
     head.append(up, down, del);
     row.append(head);
 
+    upgrade(c);
     const f = el('div', { className: 'cond-fields' });
+    const more = el('div', { className: 'cond-fields' });
     const field = (label, ...kids) => f.append(el('label', { className: 'cf' }, el('span', { textContent: label }), ...kids));
+    const extra = (label, ...kids) => more.append(el('label', { className: 'cf' }, el('span', { textContent: label }), ...kids));
 
-    field('What', select(EVENTS, c.event || 'blocked', (v) => { c.event = v; if (v !== 'blocked') delete c.stance; if (v !== 'hit') delete c.counter; }, 'Event'));
-    field('By', select([['', 'Either'], ['opponent', `${s[cpu()]} (CPU)`], ['you', `You (${s[g.me]})`]], c.attacker || '', (v) => { if (v) c.attacker = v; else delete c.attacker; setMove(c); }, 'Who does it'));
-
-    if (CONTACT.has(c.event)) {
+    // the first line reads as a sentence: WHO's MOVE should (not) EVENT, e.g. "Johnny's Deal 236S should be blocked"
+    const contact = CONTACT.has(c.event);
+    const sentence = el('div', { className: 'cond-sentence' });
+    const poss = contact ? "'s" : '';
+    sentence.append(select([['opponent', `${s[cpu()]}${poss}`], ['you', contact ? `Your (${s[g.me]}'s)` : `You (${s[g.me]})`], ['', contact ? "Anyone's" : 'Anyone']],
+      c.attacker || '', (v) => { if (v) c.attacker = v; else delete c.attacker; setMove(c); }, 'Who does it'));
+    if (contact) {
       const chips = el('span', { className: 'chips' });
-      for (const a of c.actions || []) {
-        chips.append(el('span', { className: 'chip' }, notationOf(d, keyFor(c.attacker || 'opponent'), a),
-          el('button', { textContent: '×', ariaLabel: `Remove ${a}`, onclick: (ev) => { ev.preventDefault(); c.actions = c.actions.filter((x) => x !== a); if (!c.actions.length) delete c.actions; setMove(c); dirty(); render(); } })));
+      for (const inp of c.inputs || []) {
+        const k = keysFor(c).find((x) => moveOf(d, x, inp));
+        const m = k ? moveOf(d, k, inp) : null;
+        chips.append(el('span', { className: 'chip' }, m ? m.label : inp,
+          el('button', { textContent: '×', ariaLabel: `Remove ${inp}`, onclick: (ev) => { ev.preventDefault(); c.inputs = c.inputs.filter((x) => x !== inp); setMove(c); dirty(); render(); } })));
       }
-      const add = select([['', (c.actions || []).length ? 'or...' : 'Any move'], ...moveOptions(c)], '', (v) => { if (!v) return; c.actions = [...(c.actions || []), v]; setMove(c); }, 'Add a move');
-      field('Move', chips, add);
+      sentence.append(chips, movePicker(c));
     }
-    if (c.event === 'blocked') field('Stance', select([['', 'Any'], ['standing', 'Standing'], ['crouching', 'Crouching'], ['air', 'Air']], c.stance || '', (v) => { if (v) c.stance = v; else delete c.stance; }, 'Guard stance'));
-    if (c.event === 'hit' || c.event === 'blocked') field('Hit no.', number(c.hit, (v) => { if (v) c.hit = v; else delete c.hit; }, 'Hit number', 'any'));
-    if (c.event === 'hit') field('Counter', select([['', 'Either'], ['yes', 'Counter hit'], ['no', 'Not counter']], c.counter === true ? 'yes' : c.counter === false ? 'no' : '', (v) => { if (v) c.counter = v === 'yes'; else delete c.counter; }, 'Counter hit'));
+    // "not" is a word you click: faded when off, red and underlined when on
+    const not = el('button', { className: 'not-word', textContent: 'not', title: c.not ? 'Click: it should happen' : "Click: it shouldn't happen" });
+    not.setAttribute('aria-pressed', String(!!c.not));
+    not.onclick = (ev) => { ev.preventDefault(); if (c.not) delete c.not; else { c.not = true; delete c.name; } dirty(); render(); };
+    sentence.append(el('span', { className: 'word', textContent: 'should' }), not);
+    const throwMove = contact && isThrow(c);
+    sentence.append(select(throwMove ? [['hit', 'connect'], ['whiff', 'whiff']] : EVENTS, c.event || 'blocked', (v) => { c.event = v; if (v !== 'blocked') delete c.stance; if (v !== 'hit') delete c.counter; if (!CONTACT.has(v)) { delete c.inputs; setMove(c); } }, 'What happens'));
+    f.append(sentence);
+    if (contact) {
+      const unknown = unknownMoves(c);
+      if (unknown.length) {
+        f.append(el('p', { className: 'cond-warn', textContent: `Not seen in a recording yet, so the game can't recognise it: ${unknown.join(', ')}. Record or tag a situation where it's used and it's picked up.` }));
+      }
+    }
 
-    const anchors = [['takeover', 'Takeover'], ['start', 'Rep start']];
     const mixups = g.mixups[cpu()];
-    mixups.forEach((_, m) => anchors.push([`mixup:${m + 1}`, `Mixup ${m + 1} starts`]));
-    for (const n of optionNames()) anchors.push([`option:${n}`, `Option "${n}" starts`]);
-    for (const earlier of g.conds[g.me].slice(0, i)) if (earlier.name) anchors.push([earlier.name, `"${earlier.name}" happens`]);
-    field('Counting from', select(anchors, c.from || 'takeover', (v) => { if (v === 'takeover') delete c.from; else c.from = v; }, 'Anchor'));
-    const lo = c.within ? c.within[0] : null, hi = c.within ? c.within[1] : null;
-    const setWindow = (a, b) => { if (a == null && b == null) delete c.within; else c.within = [a ?? 0, Math.max(a ?? 0, b ?? (a ?? 0))]; };
-    field('Frames', number(lo, (v) => setWindow(v, hi), 'Window first frame', 'from'), el('span', { textContent: 'to' }), number(hi, (v) => setWindow(lo, v), 'Window last frame', 'end'));
-
-    const not = el('input', { type: 'checkbox', checked: !!c.not });
-    not.onchange = () => { if (not.checked) { c.not = true; delete c.name; } else delete c.not; dirty(); render(); };
-    field('Must not happen', not);
-
     const whens = [['', 'Always']];
     mixups.forEach((n, m) => {
       for (let o = 0; o < n; ++o) {
@@ -199,53 +280,41 @@ function setupGrading(node, d, path, timeline) {
       }, 'When it applies'));
     }
 
-    const label = el('input', { value: c.label || '', placeholder: describeCondition(c), className: 'wide' });
-    label.oninput = () => { if (label.value.trim()) c.label = label.value.trim(); else delete c.label; dirty(); $('.cond-desc', row).textContent = c.label || describeCondition(c); };
-    field('Shown in game as', label);
+    // the rest behind the arrow
+    if (c.event === 'blocked') extra('Stance', select([['', 'Any'], ['standing', 'Standing'], ['crouching', 'Crouching'], ['air', 'Air']], c.stance || '', (v) => { if (v) c.stance = v; else delete c.stance; }, 'Guard stance'));
+    if (c.event === 'hit' || c.event === 'blocked') extra('Hit no.', number(c.hit, (v) => { if (v) c.hit = v; else delete c.hit; }, 'Hit number', 'any'));
+    if (c.event === 'hit') extra('Counter', select([['', 'Either'], ['yes', 'Counter hit'], ['no', 'Not counter']], c.counter === true ? 'yes' : c.counter === false ? 'no' : '', (v) => { if (v) c.counter = v === 'yes'; else delete c.counter; }, 'Counter hit'));
+    const lo = c.within ? c.within[0] : null, hi = c.within ? c.within[1] : null;
+    const setWindow = (a, b) => { if (a == null && b == null) delete c.within; else c.within = [a ?? 0, Math.max(a ?? 0, b ?? (a ?? 0))]; };
+    extra('Frames', number(lo, (v) => setWindow(v, hi), 'Window first frame', 'from'), el('span', { textContent: 'to' }), number(hi, (v) => setWindow(lo, v), 'Window last frame', 'end'));
+    const anchors = [['takeover', 'Takeover'], ['start', 'Rep start']];
+    mixups.forEach((_, m) => anchors.push([`mixup:${m + 1}`, `Mixup ${m + 1} starts`]));
+    for (const n of optionNames()) anchors.push([`option:${n}`, `Option "${n}" starts`]);
+    for (const earlier of g.conds[g.me].slice(0, i)) if (earlier.name) anchors.push([earlier.name, `"${earlier.name}" happens`]);
+    extra('Counting from', select(anchors, c.from || 'takeover', (v) => { if (v === 'takeover') delete c.from; else c.from = v; }, 'Anchor'));
+    const label = el('input', { value: c.label || '', placeholder: describeCondition(c, s[cpu()]), className: 'wide' });
+    label.oninput = () => { if (label.value.trim()) c.label = label.value.trim(); else delete c.label; dirty(); $('.cond-desc', row).textContent = c.label || describeCondition(c, s[cpu()]); };
+    extra('Shown in game as', label);
     if (!c.not) {
       const name = el('input', { value: c.name || '', placeholder: 'optional', className: 'short' });
+      name.title = 'Give this condition a name and later conditions can count their frames from the moment it happens ("Counting from").';
       name.onchange = () => { const v = name.value.trim().replace(/[^A-Za-z0-9_-]/g, ''); if (v) c.name = v; else delete c.name; dirty(); render(); };
-      field('Name (count later ones from it)', name);
+      extra('Anchor name', name);
     }
-    row.append(f);
+    const open = g.open.has(c);
+    const toggle = el('button', { className: 'more-toggle', textContent: open ? '▾ Less' : '▸ More', ariaExpanded: String(open) });
+    toggle.onclick = (ev) => { ev.preventDefault(); if (g.open.has(c)) g.open.delete(c); else g.open.add(c); render(); };
+    more.hidden = !open; // .cond-fields[hidden] keeps it hidden (the flex display would show it otherwise)
+    f.append(toggle);
+    row.append(f, more);
     return row;
+
   }
 
   function render() {
     list.replaceChildren();
     if (!g.conds[g.me].length) list.append(el('p', { className: 'facts', textContent: `No conditions: reps as ${s[g.me]} are not graded.` }));
     g.conds[g.me].forEach((c, i) => list.append(conditionRow(c, i)));
-    renderUnnamed();
-  }
-
-  // ---- moves without notation: pick the Dustloop move once
-  function renderUnnamed() {
-    const details = $('[data-unnamed]', node), out = $('[data-unnamed-list]', node);
-    out.replaceChildren();
-    let count = 0;
-    for (const side of ['p1', 'p2']) {
-      const chara = d.json.characters[side];
-      for (const [action, t] of Object.entries(d.actions[side] || {})) {
-        if (t.notation) continue;
-        ++count;
-        const pick = el('select', { ariaLabel: `Notation for ${action}` }, el('option', { value: '', textContent: 'Pick the move...' }));
-        for (const m of d.dustloop[side] || []) pick.append(el('option', { value: m.input, textContent: `${m.input}${m.name ? `  ${m.name}` : ''}` }));
-        pick.onchange = async () => {
-          if (!pick.value) return;
-          try {
-            await api('/api/names', { method: 'POST', body: { chara, action, notation: pick.value } });
-            t.notation = pick.value;
-            t.source = 'user';
-            for (const c of [...g.conds.p1, ...g.conds.p2]) if ((c.actions || []).includes(action)) { setMove(c); dirty(); }
-            toast(`${action} is ${pick.value}`);
-            render();
-          } catch (e) { toast(e.message, true); }
-        };
-        out.append(el('div', { className: 'unnamed-row' }, el('code', { textContent: action }), el('span', { textContent: s[side] }), pick));
-      }
-    }
-    details.hidden = count === 0;
-    $('summary', details).textContent = `Moves without notation (${count})`;
   }
 
   $('[data-add-cond]', node).onclick = () => {
@@ -260,79 +329,45 @@ function setupGrading(node, d, path, timeline) {
     // the CPU's move: block it; your move: it hits. Window = the selected frames, counted from takeover
     const attacker = sel.side === g.me ? 'you' : 'opponent';
     const c = { event: attacker === 'opponent' ? 'blocked' : 'hit', attacker };
-    if (sel.action && sel.action !== 'CmnActStand') c.actions = [sel.action];
+    if (sel.inputs && sel.inputs.length) c.inputs = sel.inputs;
+    else if (sel.action && sel.action !== 'CmnActStand') {
+      const t = (d.actions[sel.side] || {})[sel.action];
+      if (t && t.notation) c.inputs = [t.notation];
+      else c.actions = [sel.action]; // no name yet: match the recorded action itself
+    }
     const takeover = d.summary.lead_in + 1;
     if (sel.first >= takeover) c.within = [sel.first - takeover, sel.last - takeover];
     else { c.from = 'start'; c.within = [sel.first, sel.last]; }
-    setMove(c);
+    // frames on one of the CPU's mixup options: the condition applies when that option comes up
+    if (sel.option && sel.side === cpu()) c.when = sel.option.name ? { option: sel.option.name } : { mixup: 1, option: sel.option.index + 1 };
+    if (c.inputs) setMove(c);
     g.conds[g.me].push(c);
     dirty();
     render();
     renderPractise();
     toast(`Added to the conditions as ${s[g.me]}: check the event and window`);
   };
-  save.onclick = async () => {
-    try {
-      await api('/api/situation/meta', {
-        method: 'POST',
-        body: { path, cpu: { p1: { mixup_names: g.names.p1 }, p2: { mixup_names: g.names.p2 } },
-                practise: { p1: { success: g.conds.p1 }, p2: { success: g.conds.p2 } } },
-      });
-      save.disabled = true;
-      stateText.textContent = 'Saved. Press F9 in game to grade with it.';
-      d.json.practise = { p1: { success: JSON.parse(JSON.stringify(g.conds.p1)) }, p2: { success: JSON.parse(JSON.stringify(g.conds.p2)) } };
-      loadLibrary();
-    } catch (e) { toast(e.message, true); }
+  // a script saved: its mixups (and so the options grading can name) may have changed
+  d.onScriptSaved = () => {
+    for (const k of ['p1', 'p2']) {
+      g.mixups[k] = mixupsOf(d, k);
+      const saved = (((d.json.scripts || {})[k] || {}).mixup_names) || [];
+      g.names[k] = g.mixups[k].map((n, m) => Array.from({ length: n }, (_, o) => ((g.names[k][m] || saved[m] || [])[o]) || ''));
+    }
+    renderNames();
+    render();
+  };
+
+  // an option renamed on the timeline (the CPU script's mixup names)
+  d.onNamesChanged = (k, names) => {
+    if (!g.names[k] || !g.names[k][0]) return;
+    names.forEach((n, o) => { if (o < g.names[k][0].length) g.names[k][0][o] = n || ''; });
+    renderNames();
+    render();
   };
 
   box.hidden = false;
   renderPractise();
   renderNames();
   render();
-}
-
-// a rep's conditions and events, under its row in the reps table
-async function toggleRepDetail(row, r, d) {
-  const next = row.nextElementSibling;
-  if (next && next.classList.contains('rep-detail')) { next.remove(); return; }
-  const cell = el('td', { colSpan: 7 });
-  const you = r.as || 'p1', other = otherSide(you);
-  const detail = el('tr', { className: 'rep-detail' }, cell);
-  row.after(detail);
-  const conds = ((d.json.practise || {})[you] || {}).success || [];
-  if (r.conditions) {
-    const ul = el('ul', { className: 'rep-conds' });
-    r.conditions.forEach((x, i) => {
-      const c = conds[i];
-      const what = x.what || (c ? (c.label || describeCondition(c)) : `Condition ${i + 1}`);
-      ul.append(el('li', { className: x.status }, el('b', { textContent: x.status.toUpperCase() }), ` ${what}${x.reason ? `: ${x.reason}` : ''}`));
-    });
-    cell.append(ul);
-  }
-  if (!r.events) return;
-  try {
-    const { events } = await api(`/api/rep_events?file=${encodeURIComponent(r.events)}`);
-    const shown = events.filter((e) => e.type !== 'active' && e.type !== 'active_end');
-    const table = el('table', { className: 'events' },
-      el('thead', {}, el('tr', {}, ...['Frame', 'Who', 'What', 'Move', 'Details'].map((h) => el('th', { textContent: h })))));
-    const tb = el('tbody');
-    for (const e of shown) {
-      const details = [];
-      if (e.hit) details.push(`hit ${e.hit}`);
-      if (e.stance) details.push(e.stance);
-      if (e.counter) details.push('counter');
-      if (e.via && e.via !== 'hitbox') details.push(e.via);
-      if (e.state && !e.move) details.push(e.state.replace(/^CmnAct/, ''));
-      tb.append(el('tr', {},
-        el('td', { textContent: String(e.f) }),
-        el('td', { textContent: e.side === 'you' ? `you (${d.summary[you]})` : d.summary[other] }),
-        el('td', { textContent: e.type }),
-        el('td', { textContent: e.move ? notationOf(d, e.side === 'you' ? you : other, e.move) : '' }),
-        el('td', { textContent: details.join(', ') })));
-    }
-    table.append(tb);
-    cell.append(el('p', { className: 'facts', textContent: `${shown.length} events (frame 1 = the first frame after the rebuild; you take over on ${d.summary.lead_in + 1})` }), table);
-  } catch (e) {
-    cell.append(el('p', { className: 'warn', textContent: `Events not readable: ${e.message}` }));
-  }
 }

@@ -1,0 +1,6 @@
+configs\ggst.json
+# Johnny (P1), made from scratch in the companion app.
+# Practising as this character, you take over at the takeover frame; as the CPU, all of it plays,
+# then "then" (situation.json, scripts) decides what follows.
+# Directions are relative to this character's facing (6 = forward).
+W1

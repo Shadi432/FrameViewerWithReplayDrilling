@@ -12,6 +12,7 @@ companion web app browses and edits the library. Replay takeover (F6-F9) is buil
 build alongside it.
 
 **Setup, keys and usage: [docs/SETUP.md](docs/SETUP.md).**
+**Something wrong with a situation? What to send and how to read it: [docs/DEBUGGING.md](docs/DEBUGGING.md).**
 
 ## Manual Installation
 Download the `Standalone.zip` file from releases, and extract the contents into the win64 directory of GGST. If you are upgrading, delete the existing "cache" folder as it can cause issues if it is out of date.

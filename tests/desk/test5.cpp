@@ -1,8 +1,9 @@
 // Drill grading wired into situations: practise -> p1 -> success and scripts -> p2 -> mixup_names in situation.json, mixup
 // anchors from the CPU's script (p2_Johnny.txt),
-// the rep kept going until the last window closes, PASS / FAIL in the notice and the result in reps.jsonl.
+// the rep kept going until the last window closes, PASS / FAIL in the notice (reps aren't saved).
 #include "../../StriveFrameData/src/situation.cpp"
 #include "../../StriveFrameData/src/eddie.cpp"
+#include "../../StriveFrameData/src/training_settings.cpp"
 #include "../../StriveFrameData/src/events.cpp"
 #include "../../StriveFrameData/src/grading.cpp"
 #include <cassert>
@@ -37,6 +38,10 @@ InputHistory readHistory(asw_engine *, int) { return {}; }
 bool rebuildable(const SideState &s) { return true; }
 std::wstring rebuild(const RebuildSpec &spec) { last_spec = spec; fake_f = 0; return L""; }
 int framesSinceRebuild() { return fake_f; }
+int positionShift() { return 0; }
+bool settled() { return true; }
+std::wstring unsettledReason() { return L""; }
+const std::vector<uint8_t> &rebuildSnapshot(int) { static std::vector<uint8_t> none; return none; }
 void stopPlayback() {}
 } // namespace actionset
 
@@ -161,20 +166,8 @@ int main() {
     if (overhead) assert(n.find("Stand-block the overhead") != std::string::npos);
   }
 
-  // reps.jsonl carries the result and each condition's status
-  {
-    std::ifstream r("StriveFrameViewer_library/reps.jsonl");
-    std::string line, last;
-    int graded = 0;
-    while (std::getline(r, line)) {
-      if (line.find("\"result\"") != std::string::npos) ++graded;
-      last = line;
-    }
-    std::cerr << last << "\n";
-    assert(graded >= 3);
-    assert(last.find("\"result\": \"fail\"") != std::string::npos && last.find("\"skipped\"") != std::string::npos &&
-           last.find("\"events\": \"reps/test.jsonl\"") != std::string::npos);
-  }
+  // reps aren't saved: no reps.jsonl, no per-rep events files
+  assert(!fs::exists("StriveFrameViewer_library/reps.jsonl") && !fs::exists("StriveFrameViewer_library/reps"));
 
   // a broken condition stops the file loading, with the reason (F9 keeps playing the previous version)
   {

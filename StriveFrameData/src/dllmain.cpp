@@ -11,6 +11,7 @@
 #include "version.h"
 #include "takeover.h"
 #include "event_log.h"
+#include "moveprobe.h"
 #include "framedump.h"
 #include "dummy_script.h"
 #include "action_set.h"
@@ -122,7 +123,7 @@ public:
 
 class Keybinds {
 public:
-  static const int BUTTON_COUNT = 32;
+  static const int BUTTON_COUNT = 33;
 
   int TOGGLE_FRAMEBAR_BUTTON = VK_F1;
   int TOGGLE_HITBOX_BUTTON = VK_F2;
@@ -171,6 +172,7 @@ public:
   int TAKEOVER_MARK_BUTTON = 'I'; // while tagging: you take over here
   int REVEAL_BUTTON = 'V';        // training: reveal which mixup option came up after each rep
   int EVENT_FEED_BUTTON = 'N';    // training and replays: on-screen event feed (event_log.h)
+  int MEASURE_BUTTON = 'M';       // training: measure P1's moves (frame data and cancels, moveprobe.h)
 
   // debug (training mode only): dump the training objects' properties, to find the training options by name
   int OBJECT_DUMP_BUTTON = 'G';
@@ -186,7 +188,7 @@ public:
                                SLOT_DIAG_BUTTON, ACTION_TEST_BUTTON, REBUILD_BUTTON,
                                TAG_BUTTON, YOU_SIDE_BUTTON, SITUATION_LOAD_BUTTON, SITUATION_CLOSE_BUTTON,
                                OBJECT_DUMP_BUTTON, LIBRARY_SELECT_BUTTON, TAKEOVER_MARK_BUTTON, REVEAL_BUTTON,
-                               EVENT_FEED_BUTTON};
+                               EVENT_FEED_BUTTON, MEASURE_BUTTON};
 
   // seek distance in frames (60/s, negative = back) requested this tick, 0 if none; the last listed bind wins
   int seekFrames() {
@@ -397,7 +399,8 @@ void drawScriptStatus() {
 void drawSituationStatus() {
   const GAME_MODE mode = getGameMode();
   if (mode != GAME_MODE_TRAINING && mode != GAME_MODE_REPLAY) return;
-  const std::wstring line = situation::statusLine();
+  std::wstring line = moveprobe::statusLine();
+  if (line.empty()) line = situation::statusLine();
   if (line.empty()) return;
   static DrawContext ctx(0.0, 0.0);
   ctx.update();
@@ -586,6 +589,7 @@ void hook_UpdateBattle(AREDGameState_Battle *GameState, float DeltaTime) {
   const bool menu_right_pressed = keybindings.getButtonState(keybindings.MENU_RIGHT_BUTTON);
   const bool reveal_pressed = keybindings.getButtonState(keybindings.REVEAL_BUTTON);
   const bool event_feed_pressed = keybindings.getButtonState(keybindings.EVENT_FEED_BUTTON);
+  const bool measure_pressed = keybindings.getButtonState(keybindings.MEASURE_BUTTON);
   keybindings.resetButtons();
 
   if (record_pressed) framedump::toggle(GameState);
@@ -612,6 +616,8 @@ void hook_UpdateBattle(AREDGameState_Battle *GameState, float DeltaTime) {
   }
   if (offline_training) {
     situation::beforeTick();
+    moveprobe::beforeTick();
+    if (measure_pressed) takeoverNotice(moveprobe::toggle());
     if (situation_load_pressed) {
       if (auto text = situation::toggleLibrary(); !text.empty()) takeoverNotice(text);
     }
@@ -621,11 +627,12 @@ void hook_UpdateBattle(AREDGameState_Battle *GameState, float DeltaTime) {
                                                 library_select_pressed); !text.empty()) takeoverNotice(text);
     }
     if (takeover_keys.load) takeoverNotice(situation::reset());
-    if (object_dump_pressed) takeoverNotice(objectdump::dumpTrainingObjects());
+    if (object_dump_pressed) takeoverNotice(objectdump::dumpTrainingObjects(GameState));
     if (reveal_pressed) takeoverNotice(situation::toggleReveal());
     if (situation_close_pressed) {
-      if (auto text = situation::close(); !text.empty()) takeoverNotice(text);
+      if (auto text = situation::stopOrClose(); !text.empty()) takeoverNotice(text);
     }
+    situation::pollPlayRequest();
   }
   if (auto text = situation::pollNotice(); !text.empty()) takeoverNotice(text);
 
@@ -688,6 +695,7 @@ void hook_UpdateBattleSub(AREDGameState_Battle *GameState, float DeltaTime, bool
   if (getGameMode() == GAME_MODE_TRAINING && !GameState->bNetworkBattle) actionset::afterFrame();
   if ((getGameMode() == GAME_MODE_TRAINING || getGameMode() == GAME_MODE_REPLAY) && !GameState->bNetworkBattle) {
     situation::afterFrame(GameState);
+    if (getGameMode() == GAME_MODE_TRAINING && !GameState->bNetworkBattle) moveprobe::afterFrame();
     // after the frame bar (its active test) and the recorder (its row) have sampled this frame
     event_log::afterFrame();
   }

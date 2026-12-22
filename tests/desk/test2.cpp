@@ -1,6 +1,7 @@
 #include "../../StriveFrameData/src/situation.cpp"
 #include "event_log_stub.h"
 #include "../../StriveFrameData/src/eddie.cpp"
+#include "../../StriveFrameData/src/training_settings.cpp"
 #include <cassert>
 #include <iostream>
 asw_engine *asw_engine::get() { return nullptr; }
@@ -13,6 +14,10 @@ InputHistory readHistory(asw_engine *, int) { return {}; }
 bool rebuildable(const SideState &s) { return s.state != "Busy"; }
 std::wstring rebuild(const RebuildSpec &) { return L""; }
 int framesSinceRebuild() { return 0; }
+int positionShift() { return 0; }
+bool settled() { return true; }
+std::wstring unsettledReason() { return L""; }
+const std::vector<uint8_t> &rebuildSnapshot(int) { static std::vector<uint8_t> none; return none; }
 void stopPlayback() {}
 }
 Frame mk(int frame, int timer, const char *sol, int sol_in, const char *jhn, int jhn_in) {

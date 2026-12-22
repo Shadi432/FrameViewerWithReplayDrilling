@@ -22,6 +22,7 @@
                                                     missing ("any" or missing = any move)
       "actions":  ["NmlAtkAir5D"],                  the game's action names this move covers (the companion fills it
                                                     from the name table)
+      "inputs":   ["j.H"],                          companion only: the moves picked, by input (the mod ignores it)
       "stance":   "standing",                       blocked only: standing / crouching / air
       "hit":      1,                                only this contact number of a multi-hit move
       "counter":  true,                             hit only: must (true) or must not (false) be a counter hit
@@ -91,8 +92,9 @@ Grade evaluate(const std::vector<Condition> &conds, const std::vector<events::Ev
 // -1 when every condition is open-ended or there are none
 int horizon(const std::vector<Condition> &conds, const RepInfo &rep);
 
-// a short description of a condition ("opponent's j.H blocked standing, 0-20f after takeover")
-std::string describe(const Condition &c);
+// a short description of a condition ("opponent's j.H blocked standing, 0-20f after takeover"); with the CPU
+// character's name, "Elphelt's j.H blocked standing, ..."
+std::string describe(const Condition &c, const std::string &opponent = "");
 
 // the "result"/"conditions" fields for reps.jsonl (without the leading comma). Each condition carries "what" (its label
 // or description), so the rep still reads right after the conditions are edited.

@@ -118,7 +118,7 @@ def main():
             print("  " + c)
 
     # the measurer's own count against the frame viewer's: a disagreement means one of them misreads the move
-    disagree, offsets = [], {}
+    disagree = []
     for name, m in data["moves"].items():
         for ctx in ("hit", "block", "whiff"):
             c = m.get(ctx) or {}
@@ -131,19 +131,23 @@ def main():
             bad = [(k, fv.get(k), v) for k, v in ours.items() if v is not None and fv.get(k) is not None and v != fv.get(k)]
             if bad:
                 disagree.append((name, ctx, bad))
-                for k, f, v in bad:
-                    offsets.setdefault((ctx, k), set()).add(v - f)
     if disagree:
         print("\nThe measurer counts differently from the frame viewer (the saved numbers are the frame viewer's):")
-        # the same offset on every move is the measurer's own counting, not something about the moves: say it once
-        uniform = {key for key, offs in offsets.items() if len(offs) == 1 and
-                   sum(1 for _, c, b in disagree for k, _, _ in b if (c, k) == key) > 2}
-        for ctx, k in sorted(uniform):
-            off = next(iter(offsets[(ctx, k)]))
-            n = sum(1 for _, c, b in disagree for kk, _, _ in b if (c, kk) == (ctx, k))
-            print(f"  {k} on {ctx}: the measurer's count is {off:+d} on all {n} moves (its own counting; nothing to look at)")
+        # the same offset on most moves is the measurer's own counting, not something about the moves: say it once,
+        # and list only the moves that differ by something else
+        counts = {}
+        for _, c, b in disagree:
+            for k, f, v in b:
+                counts.setdefault((c, k), {}).setdefault(v - f, 0)
+                counts[(c, k)][v - f] += 1
+        usual = {}
+        for key, offs in sorted(counts.items()):
+            off, n = max(offs.items(), key=lambda x: x[1])
+            if n > 2:
+                usual[key] = off
+                print(f"  {key[1]} on {key[0]}: the measurer's count is {off:+d} on {n} moves (its own counting; nothing to look at)")
         for name, ctx, bad in disagree:
-            rest = [f"{k} {f} (measurer {v})" for k, f, v in bad if (ctx, k) not in uniform]
+            rest = [f"{k} {f} (measurer {v})" for k, f, v in bad if usual.get((ctx, k)) != v - f]
             if rest:
                 print(f"  {name} on {ctx}: " + ", ".join(rest) + "  <- look at this in game")
 

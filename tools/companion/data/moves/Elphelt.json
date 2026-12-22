@@ -1,0 +1,124 @@
+{
+  "character": "Elphelt",
+  "moves": {
+    "214H": {
+      "input": "2 1 4+H",
+      "cancels": []
+    },
+    "214K": {
+      "input": "2 1 4+K",
+      "cancels": []
+    },
+    "214S": {
+      "input": "2 1 4+S",
+      "cancels": [
+        {"into": "214S~S", "hit": {"first": 13, "last": 43}, "block": {"first": 13, "last": 43}}
+      ]
+    },
+    "236S": {
+      "input": "2 3 6+S",
+      "cancels": []
+    },
+    "236H": {
+      "input": "2 3 6+H",
+      "cancels": []
+    },
+    "2D": {
+      "input": "2+D",
+      "cancels": []
+    },
+    "2H": {
+      "input": "2+H",
+      "cancels": []
+    },
+    "2K": {
+      "input": "2+K",
+      "cancels": []
+    },
+    "2P": {
+      "input": "2+P",
+      "cancels": []
+    },
+    "2S": {
+      "input": "2+S",
+      "cancels": []
+    },
+    "5D": {
+      "input": "D",
+      "cancels": []
+    },
+    "5H": {
+      "input": "H",
+      "cancels": []
+    },
+    "5K": {
+      "input": "K",
+      "cancels": []
+    },
+    "5P": {
+      "input": "P",
+      "cancels": []
+    },
+    "6H": {
+      "input": "6+H",
+      "cancels": []
+    },
+    "6P": {
+      "input": "6+P",
+      "cancels": []
+    },
+    "c.S": {
+      "input": "S",
+      "cancels": []
+    },
+    "f.S": {
+      "input": "S",
+      "cancels": []
+    },
+    "214S~H": {
+      "input": "H",
+      "notes": "follow-up out of 214S (input: what's pressed after it)",
+      "cancels": []
+    },
+    "214S~K": {
+      "input": "K",
+      "notes": "follow-up out of 214S (input: what's pressed after it)",
+      "cancels": []
+    },
+    "214S~P": {
+      "input": "P",
+      "notes": "follow-up out of 214S (input: what's pressed after it)",
+      "cancels": []
+    },
+    "214S~S": {
+      "input": "S",
+      "notes": "follow-up out of 214S (input: what's pressed after it)",
+      "cancels": []
+    },
+    "5HH": {
+      "input": "H",
+      "notes": "follow-up out of 5H (input: what's pressed after it)",
+      "cancels": []
+    },
+    "236236K": {
+      "input": "2 3 6 2 3 6+K",
+      "test": "super: test by hand",
+      "cancels": []
+    },
+    "632146H": {
+      "input": "6 3 2 1 4 6+H",
+      "test": "super: test by hand",
+      "cancels": []
+    },
+    "6D or 4D": {
+      "input": "[6] D ]6[",
+      "test": "throw: test by hand",
+      "cancels": []
+    },
+    "4D": {
+      "input": "[4] D ]4[",
+      "test": "throw (back throw): test by hand",
+      "cancels": []
+    }
+  }
+}

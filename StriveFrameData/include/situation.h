@@ -1,5 +1,7 @@
 #pragma once
 
+#include <filesystem>
+
 #include <string>
 #include <vector>
 
@@ -31,17 +33,17 @@ class AREDGameState_Battle;
              converted when it opens.
     V        Reveal on/off: after each rep, say which option each mixup picked.
     F9       Reset: start the rep again (re-reads the files if they were edited since it was loaded).
-    H        Close the situation.
+    H        Stop: the playback stops but the situation stays loaded; F9 plays it again, H again closes it.
     Loading makes your character "you" and the other the CPU. A rep rebuilds the start frame, plays both scripts up to
     the takeover frame (you watch), then hands your side to the pad while the CPU's script keeps playing, then its
     "then" behaviour. Once the span runs out (+0.5 s, or later if a grading window is still open) the rep resets by
-    itself. Every rep is appended to StriveFrameViewer_library/reps.jsonl, with "as" saying which side you played.
+    itself. Reps aren't saved: the notice after each rep (PASS / FAIL when graded) is the only record.
     Drift check: each frame is compared with context.csv; "DRIFT" shows if the playback stops matching the recording
     for a reason other than you playing differently or an edit (see checkDrift in situation.cpp).
 
   Editing: the scripts are Eddienput playback files (eddie.h), edited in a text editor or the companion app; F9
   reloads them. When a character is the CPU its whole script plays (startmix / option <weight> / endmix gives a random
-  option per rep, logged in reps.jsonl), then situation.json "scripts" -> that character -> "then": idle, block,
+  option per rep), then situation.json "scripts" -> that character -> "then": idle, block,
   crouch_block, or dummy (the training dummy's own settings); "mixup_names" names its options for grading. When you
   practise as a character, the first frames_before_tag frames of its script are played for you (the lead-in).
   "practise" -> a character -> "success" holds the grading conditions for practising as it (grading.h).
@@ -65,6 +67,14 @@ int youSide();
 std::wstring toggleLibrary();
 std::wstring reset();
 std::wstring close();
+// H: stop the playback but keep the situation loaded (F9 plays it again); H while stopped closes it
+std::wstring stopOrClose();
+// training, every tick: a Play request from the companion app (library play.json)
+void pollPlayRequest();
+// shared with the move measurer (moveprobe.h): the library folder, a character's folder name, an on-screen notice
+std::filesystem::path libraryPath();
+std::string characterFolder(int chara_id);
+void notifyText(const std::wstring &text);
 bool active();
 
 // match start, mode change: cancel a tag, close the situation, drop the capture buffer

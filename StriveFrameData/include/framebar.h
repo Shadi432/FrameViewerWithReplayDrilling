@@ -1,4 +1,6 @@
 #pragma once
+#include <utility>
+#include <vector>
 
 #include "common.h"
 
@@ -23,4 +25,15 @@ struct ActiveSample {
   bool old_projectile[2] = {};
 };
 const ActiveSample &lastActive();
+
+// The frame viewer's numbers for a side, as its text line shows them now (side 0 = P1): startup, then each active
+// stretch with the gap after it (the last gap is the recovery), and frame advantage (+ = that side). valid: a move
+// with active frames has been seen. Advantage is only meaningful after a hit or a block.
+struct Stats {
+  bool valid = false;
+  int startup = 0;
+  std::vector<std::pair<int, int>> actives; // {active frames, frames after}; the last "after" is the recovery
+  int advantage = 0;
+};
+Stats currentStats(int side);
 } // namespace framebar

@@ -485,6 +485,11 @@ public:
   BIT_FIELD(0x39C, 32, throw_invuln);
   BIT_FIELD(0x39C, 64, wakeup);
   BIT_FIELD(0x3A0, 32, landed_hit);
+  // Both set on the training dummy while its Guard setting is anything but None. Found with the G probe (20 Dec 2026):
+  // set for Guard All and Random, clear for None. The setting itself wasn't found, so the mod can only warn about it
+  // (situation.cpp, startRep and statusLine).
+  BIT_FIELD(0x398, 0x800000, training_guard);
+  BIT_FIELD(0x3A0, 0x2000000, training_guard2);
   FIELD(0x3AC, direction, facing);
   FIELD(0x3B0, int, pos_x);
   FIELD(0x3B4, int, pos_y);

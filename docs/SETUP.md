@@ -23,9 +23,10 @@ Windows and the Steam version only. Offline only: see [Online play](#online-play
 7. [The companion app](#the-companion-app)
 8. [Where things are saved](#where-things-are-saved)
 9. [Online play](#online-play)
-10. [After a game update](#after-a-game-update)
-11. [Version control](#version-control)
-12. [Making a release](#making-a-release)
+10. [When something goes wrong](#when-something-goes-wrong)
+11. [After a game update](#after-a-game-update)
+12. [Version control](#version-control)
+13. [Making a release](#making-a-release)
 
 ## What gets installed
 
@@ -145,8 +146,10 @@ The mod doesn't change your training settings. Set these once for match-like rep
 | Burst gauge | Normal |
 | Counter hit | Normal |
 | RISC level | 0 |
+| Dummy guard | None (the CPU blocks through its script; a dummy that guards by itself blocks where the recording didn't). If it isn't, the status line starts with DUMMY GUARD ON |
+| Dummy counterattacks | Anything: a situation turns them all off while it plays and puts them back on H (a counterattack is a move the recording doesn't have). Leaving the battle mid-situation leaves them off |
 
-Each rep restores HP, tension, burst and RISC from the situation. The refill settings would overwrite those mid-rep, so they're the ones that matter.
+Each rep restores HP, tension, burst and RISC from the situation. The refill settings would overwrite those mid-rep, so they're the ones that matter. If the opponent's HP is full on the first frame of a rep, a refill setting is still on.
 
 ## Using it
 
@@ -166,13 +169,14 @@ Each rep restores HP, tension, burst and RISC from the situation. The refill set
 | I | While tagging | You take over here (default: at the tag start) |
 | Y | Training | Switch which character you practise as (default: the one you practised as last, else P1) |
 | L | Training | Library panel: Up/Down choose, Enter loads, Left/Right switch decks, L closes |
-| F9 | Training | Reset the rep (re-reads edited scripts) |
-| H | Training | Close the situation |
+| F9 | Training | Reset the rep (re-reads edited scripts); after H, play it again |
+| H | Training | Stop the playback, keeping the situation loaded; H again closes it |
 | V | Training | Reveal on or off: after each rep, which mixup option came up |
 | N | Training, replays | Event feed on or off: the last few events (move, hit, blocked, whiff, dash...) on screen |
+| M | Training | Developer: save P1's frame data (the frame viewer's numbers for each move) from a plan; M again stops. See `tools/movedata/README.md` |
 
 Debug keys from development, safe to ignore: K (rebuild a recorder row from `rebuild.txt`), J (set an action from
-`action_test.txt`), O / P (record P1 and play it on P2), U (rollback slot dump, replays), G (training object dump).
+`action_test.txt`), O / P (record P1 and play it on P2), U (rollback slot dump, replays), G (training object dump and memory probe: DEBUGGING.md, Finding where training mode keeps a setting).
 
 ### Tag a situation
 
@@ -194,30 +198,48 @@ why.
 1. In training mode, with the same two characters (either side), press **L**. The title says who you practise as;
    **Y** switches (in a mirror match, Y picks the side). It remembers your choice for next time.
 2. Pick a situation and press **Enter**. Every situation for the matchup is listed, newest first, whichever side the
-   characters were on when it was recorded.
-3. The status line shows **WATCH n** while both sides replay, then **GO** when you have control.
+   characters were on when it was recorded. A situation with variants shows "+N variants": Enter lists **Original**
+   and its variants to pick from (Left goes back). Or press **Play ingame** in the companion app: the game loads the
+   version shown there within half a second (training mode, same two characters).
+3. The status line shows **WATCH n** while both sides replay, then **GO** when you have control. **WAIT** before
+   that means the mod is letting what was going on finish (a combo, a knockdown, a projectile, a Roman Cancel) so
+   none of it carries into the rep: at most 2 seconds, and none at all from neutral.
 
 The first time L opens on a library with situations from before this format, they're converted (the notice says how
 many). Script edits, "then", mixup names and grading conditions carry over to the character you were practising as.
 
-The rep resets by itself half a second after the situation's length runs out. **F9** resets it early. Each rep is
-logged in `reps.jsonl`, and what happened in it (moves, hits, blocks, whiffs, movement) is written to its own events
-file under `reps\`.
+The rep resets by itself half a second after the situation's length runs out. **F9** resets it early. **H** stops it
+without closing it: F9 plays it again. Reps aren't saved: the notice after each rep is the record.
 
 ### Grade it
 
 Give a situation **success conditions** in the companion app (Grading, under the scripts) and every rep is graded:
 the notice after the rep says **PASS 2/2**, or **FAIL** with the first failed condition and why (for example
-"blocked crouching, needed standing" or "hit 4f after the window closed"). `reps.jsonl` records the result of each
-condition. Conditions are kept per character you practise as, so practising as either side can have its own. Each
-condition is one event (blocked, hit, whiff, dash, jump...), by you or the opponent, optionally a move,
-a guard stance, a counter hit, a frame window, or "must not happen". Windows count from when you take over unless you
+"blocked crouching, needed standing" or "hit 4f after the window closed"). Grading is what turns a situation into a
+drill. Conditions are kept per character you practise as, so practising as either side can have its own. Each
+condition is a move (any move either character has, picked by name and input), an event (blocked, hit, whiff, dash,
+jump...) and who does it; optionally a guard stance, a counter hit, a frame window, or "shouldn't occur". Windows count from when you take over unless you
 pick another anchor: the rep start, a mixup in the CPU's script, a named mixup option, or an earlier condition. For a
 mixup, name its options and add one condition per option with "Applies when ... comes up". The rep keeps running until
 the last window closes. The format is described in `StriveFrameData/include/grading.h`.
 
 **DRIFT** on the status line means the playback stopped matching the recording for some reason other than you playing
-differently or an edit. It's logged too.
+differently or an edit.
+
+### Variants
+
+The **Original** can be edited, and **Reset to original** puts the recording back. To try something while keeping the
+Original, make a **variant** in the companion app (**Add new variant**): its own scripts, takeover and end frames, CPU
+settings and grading conditions. Start positions (**Set starting positions**, dragged on a picture of the stage) and
+starting tension are shared by the Original and every variant. A situation can have
+as many as you like, for drills or experiments from the same moment; in game you pick one after choosing the situation,
+and decks can hold a single variant. Situations whose scripts were edited before variants existed keep those edits as a
+variant called "Edit" the first time the app opens them, and the Original goes back to how it was recorded.
+
+### Make one from scratch
+
+**New situation** in the companion app (sidebar) places both characters standing anywhere on the stage, facing each
+other, with empty scripts to write. There's no recording to compare with, so no drift check.
 
 ### Edit the scripts
 
@@ -253,8 +275,9 @@ Or double-click `tools/companion/start_companion.bat`. It opens http://127.0.0.1
 computer. If the game isn't in the default Steam folder, pass `--library "<Win64>\StriveFrameViewer_library"` once; it's
 remembered.
 
-It searches and filters situations, edits names, notes, tags and the end behaviour, edits scripts as text or on a frame
-timeline, builds decks for the L panel, and exports or imports situations as zip files. See
+Pick who you play and the opponent in the sidebar, then a situation: edit its name, notes and tags, make variants, edit
+scripts as text or on a frame timeline (with mixup tracks), set grading conditions, play it in game, build decks for the
+L panel, and export or import situations as zip files. See
 `tools/companion/README.md` for the timeline keys. The game can stay open: F9 picks up script changes, and the L panel
 shows new names and decks next time it opens.
 
@@ -264,12 +287,11 @@ Under `Win64\`:
 
 | Path | What |
 | --- | --- |
-| `StriveFrameViewer_library\situations\<P1>\<P2>\<time>_<id>\` | One situation: `situation.json`, `p1_<Character>.txt`, `p2_<Character>.txt`, `context.csv` |
+| `StriveFrameViewer_library\situations\<P1>\<P2>\<time>_<id>\` | One situation: `situation.json`, `p1_<Character>.txt`, `p2_<Character>.txt`, `context.csv`, and each variant's scripts (`v1_p1_<Character>.txt`, ...) |
 | `StriveFrameViewer_library\decks\*.json` | Decks (made in the app) |
-| `StriveFrameViewer_library\reps.jsonl` | One line per rep: when, who you played as, how it ended, drift, mixup picks, grading, its events file |
-| `StriveFrameViewer_library\reps\*.jsonl` | One file per rep: the events in it, one per line (see `include/event_log.h`) |
-| `StriveFrameViewer_library\_deleted\` | Situations deleted from the app |
+| `StriveFrameViewer_library\play.json`, `play_result.json` | The app's Play request and the game's answer |
 | `StriveFrameViewer_library\settings.json` | The characters you practised as, most recent first (the library starts on their side) |
+| `StriveFrameViewer_library\debug\drift_*.csv` | Drift dumps: a rep that drifted next to the rep before it ([DEBUGGING.md](DEBUGGING.md)) |
 | `StriveFrameViewer_dumps\` | F10 recordings (`dump_`, `raw_`, and `events_` with the events found) and debug output |
 | `UE4SS.log` | The mod's log |
 
@@ -281,6 +303,11 @@ came from are gone.
 The mod turns itself off in network modes, but Arc System Works treats mod-based advantages as a EULA violation.
 Before ranked or any online play, rename or remove `dwmapi.dll` in `Win64` and restart the game. Without it, nothing
 loads. Put it back to use the mod again.
+
+## When something goes wrong
+
+If a situation plays differently from the recording (the status line shows DRIFT), or anything else misbehaves,
+[DEBUGGING.md](DEBUGGING.md) lists the logs to send and how to read them.
 
 ## After a game update
 

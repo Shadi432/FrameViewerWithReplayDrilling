@@ -1,0 +1,166 @@
+{
+  "character": "Johnny",
+  "moves": {
+    "214H": {
+      "input": "2 1 4+H",
+      "cancels": []
+    },
+    "236H": {
+      "input": "2 3 6+H",
+      "cancels": [
+        {"into": "236HH", "whiff": {"first": 29, "last": 34}, "draft": true}
+      ]
+    },
+    "236P": {
+      "input": "2 3 6+P",
+      "cancels": []
+    },
+    "236K": {
+      "input": "2 3 6+K",
+      "cancels": []
+    },
+    "236S": {
+      "input": "2 3 6+S",
+      "cancels": []
+    },
+    "2D": {
+      "input": "2+D",
+      "cancels": [
+        {"into": "special", "hit": {"first": 17, "last": 63}, "block": {"first": 17, "last": 63}, "draft": true}
+      ]
+    },
+    "2H": {
+      "input": "2+H",
+      "cancels": [
+        {"into": "special", "hit": {"first": 26, "last": 85}, "block": {"first": 26, "last": 85}, "draft": true}
+      ]
+    },
+    "2K": {
+      "input": "2+K",
+      "cancels": [
+        {"into": "2D", "hit": {"first": 19, "last": 21}, "block": {"first": 19, "last": 21}, "draft": true},
+        {"into": "5D", "hit": {"first": 19, "last": 21}, "block": {"first": 19, "last": 21}, "draft": true},
+        {"into": "6H", "hit": {"first": 19, "last": 21}, "block": {"first": 19, "last": 21}, "draft": true},
+        {"into": "6K", "hit": {"first": 19, "last": 21}, "block": {"first": 19, "last": 21}, "draft": true},
+        {"into": "6P", "hit": {"first": 19, "last": 21}, "block": {"first": 19, "last": 21}, "draft": true},
+        {"into": "special", "hit": {"first": 19, "last": 21}, "block": {"first": 19, "last": 21}, "draft": true},
+        {"into": "super", "hit": {"first": 19, "last": 21}, "block": {"first": 19, "last": 21}, "draft": true}
+      ]
+    },
+    "2P": {
+      "input": "2+P",
+      "cancels": [
+        {"into": "5P", "hit": {"first": 17, "last": 27}, "block": {"first": 17, "last": 27}, "draft": true},
+        {"into": "6H", "hit": {"first": 17, "last": 27}, "block": {"first": 17, "last": 27}, "draft": true},
+        {"into": "6K", "hit": {"first": 17, "last": 27}, "block": {"first": 17, "last": 27}, "draft": true},
+        {"into": "6P", "hit": {"first": 17, "last": 27}, "block": {"first": 17, "last": 27}, "draft": true},
+        {"into": "special", "hit": {"first": 17, "last": 19}, "block": {"first": 17, "last": 19}, "draft": true}
+      ]
+    },
+    "2S": {
+      "input": "2+S",
+      "cancels": [
+        {"into": "2H", "hit": {"first": 25, "last": 47}, "block": {"first": 25, "last": 47}, "draft": true},
+        {"into": "5H", "hit": {"first": 25, "last": 47}, "block": {"first": 25, "last": 47}, "draft": true},
+        {"into": "special", "hit": {"first": 25, "last": 47}, "block": {"first": 25, "last": 47}, "draft": true}
+      ]
+    },
+    "5D": {
+      "input": "D",
+      "cancels": []
+    },
+    "5H": {
+      "input": "H",
+      "cancels": [
+        {"into": "special", "hit": {"first": 29, "last": 61}, "block": {"first": 29, "last": 61}, "draft": true}
+      ]
+    },
+    "5K": {
+      "input": "K",
+      "cancels": [
+        {"into": "2D", "hit": {"first": 20, "last": 24}, "block": {"first": 20, "last": 24}, "draft": true},
+        {"into": "5D", "hit": {"first": 20, "last": 24}, "block": {"first": 20, "last": 24}, "draft": true},
+        {"into": "6H", "hit": {"first": 20, "last": 24}, "block": {"first": 20, "last": 24}, "draft": true},
+        {"into": "6K", "hit": {"first": 20, "last": 24}, "block": {"first": 20, "last": 24}, "draft": true},
+        {"into": "6P", "hit": {"first": 20, "last": 24}, "block": {"first": 20, "last": 24}, "draft": true},
+        {"into": "dash", "hit": {"first": 20, "last": 24}, "block": {"first": 20, "last": 24}, "draft": true},
+        {"into": "jump", "hit": {"first": 20, "last": 32}, "block": {"first": 20, "last": 32}, "draft": true},
+        {"into": "special", "hit": {"first": 20, "last": 24}, "block": {"first": 20, "last": 24}, "draft": true}
+      ]
+    },
+    "5P": {
+      "input": "P",
+      "cancels": [
+        {"into": "2P", "hit": {"first": 18, "last": 28}, "block": {"first": 18, "last": 28}, "draft": true},
+        {"into": "6H", "hit": {"first": 18, "last": 28}, "block": {"first": 18, "last": 28}, "draft": true},
+        {"into": "6K", "hit": {"first": 18, "last": 28}, "block": {"first": 18, "last": 28}, "draft": true},
+        {"into": "6P", "hit": {"first": 18, "last": 28}, "block": {"first": 18, "last": 28}, "draft": true},
+        {"into": "special", "hit": {"first": 18, "last": 21}, "block": {"first": 18, "last": 21}, "draft": true},
+        {"into": "super", "hit": {"first": 18, "last": 21}, "block": {"first": 18, "last": 21}, "draft": true}
+      ]
+    },
+    "6H": {
+      "input": "6+H",
+      "cancels": [
+        {"into": "special", "hit": {"first": 34, "last": 70}, "block": {"first": 34, "last": 70}, "draft": true}
+      ]
+    },
+    "6K": {
+      "input": "6+K",
+      "cancels": [
+        {"into": "special", "hit": {"first": 30, "last": 50}, "block": {"first": 30, "last": 50}, "draft": true}
+      ]
+    },
+    "6P": {
+      "input": "6+P",
+      "cancels": [
+        {"into": "special", "hit": {"first": 25, "last": 48}, "block": {"first": 25, "last": 48}, "draft": true}
+      ]
+    },
+    "c.S": {
+      "input": "S",
+      "test": "whiff: came out as NmlAtk5CFar from far away (can't whiff as itself)",
+      "cancels": [
+        {"into": "2D", "hit": {"first": 22, "last": 36}, "block": {"first": 22, "last": 36}, "draft": true},
+        {"into": "2H", "hit": {"first": 22, "last": 36}, "block": {"first": 22, "last": 36}, "draft": true},
+        {"into": "2S", "hit": {"first": 22, "last": 36}, "block": {"first": 22, "last": 36}, "draft": true},
+        {"into": "5D", "hit": {"first": 22, "last": 36}, "block": {"first": 22, "last": 36}, "draft": true},
+        {"into": "5H", "hit": {"first": 22, "last": 36}, "block": {"first": 22, "last": 36}, "draft": true},
+        {"into": "5S", "hit": {"first": 22, "last": 36}, "block": {"first": 22, "last": 36}, "draft": true},
+        {"into": "6H", "hit": {"first": 22, "last": 36}, "block": {"first": 22, "last": 36}, "draft": true},
+        {"into": "6K", "hit": {"first": 22, "last": 36}, "block": {"first": 22, "last": 36}, "draft": true},
+        {"into": "6P", "hit": {"first": 22, "last": 36}, "block": {"first": 22, "last": 36}, "draft": true},
+        {"into": "dash", "hit": {"first": 22, "last": 27}, "block": {"first": 22, "last": 27}, "draft": true},
+        {"into": "jump", "hit": {"first": 22, "last": 36}, "block": {"first": 22, "last": 36}, "draft": true},
+        {"into": "special", "hit": {"first": 22, "last": 36}, "block": {"first": 22, "last": 36}, "draft": true},
+        {"into": "super", "hit": {"first": 22, "last": 36}, "block": {"first": 22, "last": 36}, "draft": true}
+      ]
+    },
+    "f.S": {
+      "input": "S",
+      "test": "whiff: came out as NmlAtk5CFar from far away (can't whiff as itself)",
+      "cancels": [
+      ]
+    },
+    "236236S": {
+      "input": "2 3 6 2 3 6+S",
+      "test": "super: test by hand",
+      "cancels": []
+    },
+    "632146H": {
+      "input": "6 3 2 1 4 6+H",
+      "test": "super: test by hand",
+      "cancels": []
+    },
+    "6D or 4D": {
+      "input": "[6] D ]6[",
+      "test": "throw: test by hand",
+      "cancels": []
+    },
+    "4D": {
+      "input": "[4] D ]4[",
+      "test": "throw (back throw): test by hand",
+      "cancels": []
+    }
+  }
+}

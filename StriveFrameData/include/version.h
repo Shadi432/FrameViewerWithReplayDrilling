@@ -7,3 +7,6 @@
 #define SITUATION_LIBRARY_WIDEN_(s) L##s
 #define SITUATION_LIBRARY_WIDEN(s) SITUATION_LIBRARY_WIDEN_(s)
 #define SITUATION_LIBRARY_VERSION_W SITUATION_LIBRARY_WIDEN(SITUATION_LIBRARY_VERSION)
+
+// the game version situations and measurements are saved on (Steam, Dec 2026 patch; exe size). Checked on load, warns only
+constexpr const char *GAME_BUILD = "ragna-83527752";

@@ -1,4 +1,6 @@
 #include "object_dump.h"
+#include "arcsys.h"
+#include "probe_writer.h"
 
 #include <DynamicOutput/Output.hpp>
 #include <UE4SSProgram.hpp>
@@ -9,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <cwctype>
 #include <filesystem>
 #include <format>
@@ -67,7 +70,7 @@ void writeProperties(std::ofstream &f, UObject *object) {
 
 } // namespace
 
-std::wstring objectdump::dumpTrainingObjects() {
+std::wstring objectdump::dumpTrainingObjects(void *game_state) {
   const std::filesystem::path dir = std::filesystem::path(RC::UE4SSProgram::get_program().get_working_directory()) / "StriveFrameViewer_dumps";
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
@@ -77,10 +80,12 @@ std::wstring objectdump::dumpTrainingObjects() {
 
   std::vector<UObject *> training;
   std::set<std::wstring> setting_classes;
+  UObject *game_common = nullptr; // the live REDGameCommon (for the probe)
   UObjectGlobals::ForEachUObject([&](UObject *object, int32, int32) {
     if (!object || object->IsA<UStruct>()) return LoopAction::Continue; // classes, structs and functions: no values
     UClass *cls = object->GetClassPrivate();
     if (!cls) return LoopAction::Continue;
+    if (!game_common && std::wstring(cls->GetName()) == L"REDGameCommon" && !object->HasAnyFlags(RF_ClassDefaultObject)) game_common = object;
     const std::wstring class_name = lower(std::wstring(cls->GetName()));
     const std::wstring object_name = lower(std::wstring(object->GetName()));
     if (class_name.find(L"training") != std::wstring::npos || object_name.find(L"training") != std::wstring::npos) {
@@ -100,7 +105,9 @@ std::wstring objectdump::dumpTrainingObjects() {
   f << "\n# classes containing \"Setting\" (names only): " << setting_classes.size() << "\n";
   for (const auto &name : setting_classes) f << narrow(name) << '\n';
 
-  send<LogLevel::Verbose>(STR("[objectdump] {} training objects, {} setting classes -> {}\n"), training.size(), setting_classes.size(),
-                          path.wstring());
-  return std::format(L"Dumped {} training objects to {}", training.size(), path.filename().wstring());
+  const std::wstring probe = probewriter::write(dir, timestamp(), game_state, game_common, asw_engine::get(), asw_state::get());
+  send<LogLevel::Verbose>(STR("[objectdump] {} training objects, {} setting classes -> {}; memory probe -> {}\n"), training.size(),
+                          setting_classes.size(), path.wstring(), probe.empty() ? L"(not written)" : probe);
+  return std::format(L"Dumped {} training objects to {}{}", training.size(), path.filename().wstring(),
+                     probe.empty() ? L"" : L", memory to " + probe);
 }

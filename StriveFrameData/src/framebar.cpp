@@ -1,4 +1,5 @@
 #include "framebar.h"
+#include <functional>
 
 #include "arcsys.h"
 #include "draw_utils.h"
@@ -869,8 +870,26 @@ struct FrameBar::Data {
   void draw();
 };
 
+namespace {
+// the frame bar (one per game), for framebar::currentStats
+std::function<framebar::Stats(int)> stats_of;
+}
+
 FrameBar::Data::Data()
-: tool(CENTER_X_RATIO, CENTER_Y_RATIO) {}
+: tool(CENTER_X_RATIO, CENTER_Y_RATIO) {
+  stats_of = [this](int side) {
+    framebar::Stats out;
+    const auto &layout = currentLayout();
+    const auto &stats = side == 0 ? layout.data.first.displayed_stats : layout.data.second.displayed_stats;
+    out.valid = !stats.actives.empty() && stats.actives.front().first > 0;
+    out.startup = stats.startup;
+    out.actives = stats.actives;
+    out.advantage = side == 0 ? layout.advantage : -layout.advantage;
+    return out;
+  };
+}
+
+framebar::Stats framebar::currentStats(int side) { return stats_of ? stats_of(side) : framebar::Stats{}; }
 
 void FrameBar::Data::addFrame() {
   const auto engine = asw_engine::get();

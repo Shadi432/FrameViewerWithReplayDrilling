@@ -1,4 +1,5 @@
 #include "action_set.h"
+#include <cstdlib>
 
 #include "arcsys.h"
 #include "sigscan.h"
@@ -9,6 +10,9 @@
 
 #include <array>
 #include <cstring>
+#ifdef _MSC_VER
+#include <excpt.h> // EXCEPTION_EXECUTE_HANDLER for copyGuarded's __except
+#endif
 #include <exception>
 #include <filesystem>
 #include <format>
@@ -69,6 +73,49 @@ struct Playback {
   bool relative = false;          // inputs are facing-relative
   std::array<int, 2> live_from{INT_MAX, INT_MAX}; // per spec side: hand over to the game's input from this frame
 } playback;
+int position_shift = 0; // see rebuild: both characters moved because the camera stopped short
+int settled_frames = 0;  // frames in a row both characters were settled (actionset::settled)
+std::wstring unsettled;  // why they weren't, the last frame they weren't
+std::vector<uint8_t> snapshots[2]; // actionset::rebuildSnapshot
+
+bool copyGuarded(void *dst, const void *src, size_t n) {
+  if (!src) return false;
+#ifdef _MSC_VER
+  __try {
+    memcpy(dst, src, n);
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+#else
+  memcpy(dst, src, n);
+  return true;
+#endif
+}
+
+// settled this frame? (see actionset::settled); why not, in `why`
+bool settledNow(asw_engine *engine, std::wstring &why) {
+  for (int side = 0; side < 2; ++side) {
+    asw_player *p = engine->players[side].entity; // non-const, as readSide: FIELD accessors
+    const std::wstring who = side == 0 ? L"P1" : L"P2";
+    if (!p) return why = who + L" missing", false;
+    if (p->hitstop > 0) return why = who + L" in hitstop", false;
+    if (p->pos_y > 0) return why = who + L" in the air", false;
+    if (p->is_stunned()) return why = who + L" in hitstun, blockstun or a knockdown", false;
+    if (!p->can_act()) {
+      const char *state = p->get_BB_state();
+      return why = who + L" busy (" + (state ? std::wstring(state, state + strnlen(state, 32)) : L"?") + L")", false;
+    }
+    if (p->slowdown_timer > 0) return why = who + L" slowed down (Roman Cancel)", false;
+  }
+  for (int i = 0; i < engine->entity_count; ++i) {
+    asw_entity *e = engine->entities[i];
+    if (!e || e->is_player) continue;
+    if (e->is_active() && e->hitbox_count > 0) return why = L"an object with a hitbox is alive", false;
+  }
+  why.clear();
+  return true;
+}
 using actionset::MAX_MOVE_BACK;
 constexpr int PLAY_PAST_TAG = 60;  // keep playing both sides this long after the tagged frame (comparison only)
 constexpr int WATCH_FRAMES = 600;
@@ -242,12 +289,16 @@ struct Row {
 
 bool actionset::rebuildable(const SideState &s) {
   if (s.pos_y > 0) return false;
-  if (s.in_hitstun || s.in_blockstun) return true;
+  // common reactions by name. Any other common state needs the character able to act, even in hitstun: the roll
+  // (CmnActKorogari, hitstun 9993) crashed the game on the frame after its rebuild (20 Dec 2026, DRIFT_DIARY 15), and
+  // wall stick, crumple, dizzy and being thrown were never meant to start (docs/STATES.md)
   if (s.state.rfind("CmnAct", 0) == 0) {
     static const char *reactions[] = {"Down", "Bound", "2Stand", "Nokezori", "Guard", "Hajikare", "Ukemi", "Blow", "Kirimomi"};
     for (const char *r : reactions) {
       if (s.state.find(r) != std::string::npos) return true;
     }
+  } else if (s.in_hitstun || s.in_blockstun) {
+    return true; // a character's own reaction state
   }
   // grounded and able to act, and not landing from a jump or dashing (those still carry the movement they started with)
   if (!s.can_act) return false;
@@ -381,6 +432,8 @@ bool readRows(const std::filesystem::path &path, std::vector<Row> &out, std::wst
       s.blockstun = toInt(get("blockstun"));
       s.in_blockstun = toInt(get("in_blockstun")) != 0;
       s.hitstun = toInt(get("hitstun"));
+      s.has_hitstop = col.count(p + "hitstop") != 0;
+      s.hitstop = toInt(get("hitstop"));
       if (col.count(p + "enable_flag") && col.count(p + "attack_flag")) {
         try {
           s.enable_flag = static_cast<unsigned>(std::stoul(get("enable_flag"), nullptr, 0));
@@ -429,10 +482,10 @@ void applySide(asw_engine *engine, int side, const SideRow &s) {
   p->facing = facing;
   p->hp = hp;
   p->risc = risc;
-  if (s.in_blockstun) {
-    int blockstun = s.blockstun;
-    p->blockstun = blockstun;
-  }
+  // stun counters always, as recorded: written only while in stun, a block or hit still running when the last rep
+  // was cut carried into the next one (found 19 Dec 2026: a frame-1 back-dash didn't come out)
+  int blockstun = s.blockstun;
+  p->blockstun = blockstun;
   // Action-state flags, written after the script steps (which set some of them, but not all: without these the rebuilt
   // action never ends and frame advantage counts up forever)
   if (s.has_flags) {
@@ -445,15 +498,17 @@ void applySide(asw_engine *engine, int side, const SideRow &s) {
     p->enable_flag = enable;
     p->attack_flag = attack;
   }
-  // the raw hitstun field is only meaningful while in hitstun (it counts down 15, 14, ... during knockback actions;
-  // outside them it holds unrelated large values), so only write it then
-  if (s.in_hitstun) {
-    int hitstun = s.hitstun;
-    p->hitstun = hitstun;
-  }
+  // the raw hitstun field counts down 15, 14, ... during knockback actions and holds other large values outside them:
+  // written as recorded either way (see blockstun above)
+  int hitstun = s.hitstun;
+  p->hitstun = hitstun;
+  // always: whatever the character was frozen for when the last rep was cut off mustn't carry over (see SideState)
+  int hitstop = s.has_hitstop ? s.hitstop : 0;
+  p->hitstop = hitstop;
   int tension = s.tension, burst = s.burst;
   engine->players[side].tension = tension;
   engine->burst[side] = burst;
+  charastate::apply(p->chara_id, p, s.chara_values);
 }
 
 // Put the camera where the row had it, so nobody is outside the screen and pushed back in on the next frame.
@@ -598,6 +653,28 @@ std::wstring actionset::rebuild(const RebuildSpec &spec) {
   applySide(engine, 1 - spec.map0, rows[1]);
   applyCamera(spec.camera, rows, stage_shift);
 
+  // The camera can stop short of where the recording had it: the game keeps it off this stage's edges, and stages
+  // aren't all the same width (found 19 Dec 2026: a corner recorded with the camera at +960 got +923 here, and the
+  // screen edge pushed the cornered character 37,000 out of the corner on the first frame). Move both characters by
+  // what the camera fell short, so they keep their place against the edge of the screen and the corner.
+  position_shift = 0;
+  if (spec.camera.recorded) {
+    if (auto *scene = asw_scene::get()) {
+      const int want = spec.camera.center + stage_shift, got = scene->camera_center;
+      if (got != want && std::abs(got - want) <= 300) {
+        position_shift = (got - want) * 1000;
+        for (int side = 0; side < 2; ++side) {
+          asw_player *p = engine->players[side].entity;
+          int x = p->pos_x; // read as readSide does; non-const: FIELD setters take T&
+          x += position_shift;
+          p->pos_x = x;
+        }
+        send<LogLevel::Verbose>(STR("[actionset] {}: the camera stops at {} here (recorded {}): both characters moved {}\n"),
+                                spec.label, got - stage_shift, spec.camera.center, position_shift);
+      }
+    }
+  }
+
   // Input history: without it the game's command recognition starts empty and a special whose motion was entered
   // before the start frame comes out as a plain button press (found 12 Dec 2026)
   if (spec.has_history) {
@@ -619,6 +696,13 @@ std::wstring actionset::rebuild(const RebuildSpec &spec) {
   playback.live_from = spec.live_from;
   playback.active = !playback.inputs.empty();
   playback.rebuilt = true;
+
+  // both characters' memory as rebuilt, for drift dumps (rebuildSnapshot)
+  for (int side = 0; side < 2; ++side) {
+    snapshots[side].assign(PLAYER_SNAPSHOT_BYTES, 0);
+    if (!copyGuarded(snapshots[side].data(), engine->players[side].entity, PLAYER_SNAPSHOT_BYTES)) snapshots[side].clear();
+  }
+  settled_frames = 0; // what's rebuilt now is the start of a rep, not a settled moment
 
   // safety net: watch both rebuilt characters until their actions end (see afterFrame)
   for (int side = 0; side < 2; ++side) {
@@ -666,9 +750,12 @@ actionset::SideState actionset::readSide(asw_engine *engine, int side) {
   s.enable_flag = static_cast<unsigned>(p->enable_flag);
   s.attack_flag = static_cast<unsigned>(p->attack_flag);
   s.has_flags = true;
+  s.has_hitstop = true;
+  s.hitstop = p->hitstop;
   const auto *raw = reinterpret_cast<const char *>(p);
   const int offsets[5] = {0x1B4, 0x1B8, 0x1C8, 0x398, 0x3A0};
   for (int i = 0; i < 5; ++i) s.flags[i] = *reinterpret_cast<const unsigned *>(raw + offsets[i]);
+  s.chara_values = charastate::read(s.chara, p);
   return s;
 }
 
@@ -693,7 +780,11 @@ actionset::InputHistory actionset::readHistory(asw_engine *engine, int side) {
 
 void actionset::afterFrame() {
   auto *engine = asw_engine::get();
-  if (!engine || !request_action) return;
+  if (!engine || !engine->players[0].entity || !engine->players[1].entity) return;
+  std::wstring why;
+  settled_frames = settledNow(engine, why) ? settled_frames + 1 : 0;
+  if (!why.empty()) unsettled = why;
+  if (!request_action) return;
   for (int side = 0; side < 2; ++side) {
     auto &w = watches[side];
     if (!w.player) continue;
@@ -723,6 +814,14 @@ void actionset::stopPlayback() {
   playback.active = false;
   playback.rebuilt = false;
 }
+
+int actionset::positionShift() { return position_shift; }
+
+bool actionset::settled() { return settled_frames >= SETTLE_FRAMES; }
+
+std::wstring actionset::unsettledReason() { return settled() ? L"" : unsettled; }
+
+const std::vector<uint8_t> &actionset::rebuildSnapshot(int side) { return snapshots[side == 0 ? 0 : 1]; }
 
 int actionset::framesSinceRebuild() {
   if (!playback.rebuilt) return -1;
